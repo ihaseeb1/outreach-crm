@@ -23,6 +23,23 @@ const PUBLIC_PREFIXES = [
 ];
 
 export async function updateSession(request: NextRequest) {
+  // Public paths need no session at all, so decide that FIRST — before
+  // creating a Supabase client and calling getUser(). Previously every
+  // public hit (login page, tracking pixel, cron tick, unsubscribe link)
+  // paid a Supabase Auth round-trip in middleware for a result that was
+  // then ignored. Returning early keeps that cost at zero for public
+  // traffic. Protected paths are untouched: they still go through the
+  // full getUser() check and login redirect below. The only behaviour
+  // change is that a session token is no longer refreshed while sitting
+  // on a public page; it still refreshes on every protected page.
+  const path = request.nextUrl.pathname;
+  const isPublic = PUBLIC_PREFIXES.some(
+    (prefix) => path === prefix || path.startsWith(`${prefix}/`),
+  );
+  if (isPublic) {
+    return NextResponse.next({ request });
+  }
+
   let response = NextResponse.next({ request });
 
   // Second option in each pair is what the Supabase↔Vercel integration sets.
@@ -53,12 +70,9 @@ export async function updateSession(request: NextRequest) {
     data: { user },
   } = await supabase.auth.getUser();
 
-  const path = request.nextUrl.pathname;
-  const isPublic = PUBLIC_PREFIXES.some(
-    (prefix) => path === prefix || path.startsWith(`${prefix}/`),
-  );
-
-  if (!user && !isPublic) {
+  // Public paths already returned above, so reaching here means the
+  // path is protected and an unauthenticated visitor must go to /login.
+  if (!user) {
     const url = request.nextUrl.clone();
     url.pathname = "/login";
     url.searchParams.set("next", path);
