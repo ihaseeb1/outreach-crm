@@ -9,7 +9,7 @@ export default function NotFound() {
           That page, contact, or campaign doesn&apos;t exist — or it belongs to a
           different workspace.
         </p>
-        <Link className="btn-secondary" href="/dashboard">
+        <Link className="btn-secondary" href="/dashboard" prefetch={false}>
           Back to the dashboard
         </Link>
       </div>

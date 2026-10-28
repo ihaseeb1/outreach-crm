@@ -86,7 +86,7 @@ function LoginForm() {
 
       <p className="hint">
         No account?{" "}
-        <Link className="text-[var(--color-brand)] hover:underline" href="/signup">
+        <Link className="text-[var(--color-brand)] hover:underline" href="/signup" prefetch={false}>
           Create one
         </Link>
       </p>

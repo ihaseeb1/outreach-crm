@@ -140,13 +140,13 @@ export default async function ProspectingPage({
             </span>
           </h2>
           <div className="flex flex-wrap gap-2">
-            <Link className="btn-secondary" href="/prospecting?status=failed">
+            <Link className="btn-secondary" href="/prospecting?status=failed" prefetch={false}>
               Failed ({failedCount ?? 0})
             </Link>
-            <Link className="btn-secondary" href="/prospecting?http=errors">
+            <Link className="btn-secondary" href="/prospecting?http=errors" prefetch={false}>
               HTTP errors ({blockedCount ?? 0})
             </Link>
-            <Link className="btn-secondary" href="/prospecting?status=done&no_emails=1">
+            <Link className="btn-secondary" href="/prospecting?status=done&no_emails=1" prefetch={false}>
               Done, no emails
             </Link>
           </div>
@@ -198,7 +198,7 @@ export default async function ProspectingPage({
             <button className="btn-primary" type="submit">
               Filter
             </button>
-            <Link className="btn-secondary" href="/prospecting">
+            <Link className="btn-secondary" href="/prospecting" prefetch={false}>
               Reset
             </Link>
           </div>

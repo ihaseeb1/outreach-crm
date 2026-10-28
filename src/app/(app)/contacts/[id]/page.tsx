@@ -168,7 +168,7 @@ export default async function ContactPage({
   return (
     <div className="space-y-6">
       <div>
-        <Link className="hint hover:underline" href="/contacts">
+        <Link className="hint hover:underline" href="/contacts" prefetch={false}>
           ← Contacts
         </Link>
         <div className="mt-1 flex flex-wrap items-start justify-between gap-3">
@@ -180,7 +180,7 @@ export default async function ContactPage({
                 <Link
                   className="text-[var(--color-brand)] hover:underline"
                   href={`/domains/${encodeURIComponent(contact.domain)}`}
-                >
+                 prefetch={false}>
                   {contact.domain}
                 </Link>
               ) : (
@@ -196,7 +196,7 @@ export default async function ContactPage({
               stages={stages}
             />
             {conversationId && (
-              <Link className="btn-secondary" href={`/inbox?c=${conversationId}`}>
+              <Link className="btn-secondary" href={`/inbox?c=${conversationId}`} prefetch={false}>
                 Open conversation
               </Link>
             )}
@@ -292,7 +292,7 @@ export default async function ContactPage({
               </div>
             </div>
           ))}
-          <Link className="text-sm text-[var(--color-brand)] hover:underline" href="/deals">
+          <Link className="text-sm text-[var(--color-brand)] hover:underline" href="/deals" prefetch={false}>
             All deals →
           </Link>
         </section>

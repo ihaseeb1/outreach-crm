@@ -102,7 +102,7 @@ export function CampaignNameCell({
       <Link
         className="font-medium text-[var(--color-brand)] hover:underline"
         href={`/campaigns/${campaignId}`}
-      >
+       prefetch={false}>
         {initialName}
       </Link>
       <button

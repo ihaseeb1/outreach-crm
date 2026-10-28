@@ -261,7 +261,7 @@ export default async function CampaignDetailPage({
     <div className="space-y-6">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <Link className="hint hover:underline" href="/campaigns">
+          <Link className="hint hover:underline" href="/campaigns" prefetch={false}>
             ← Campaigns
           </Link>
           <h1 className="mt-1 text-2xl font-semibold">{campaign.name}</h1>
@@ -474,7 +474,7 @@ export default async function CampaignDetailPage({
                 <Link
                   className="btn-secondary px-2.5 py-1.5 text-xs"
                   href={`${pageHref(page - 1)}#enrolled`}
-                >
+                 prefetch={false}>
                   ← Previous
                 </Link>
               ) : (
@@ -486,7 +486,7 @@ export default async function CampaignDetailPage({
                 <Link
                   className="btn-secondary px-2.5 py-1.5 text-xs"
                   href={`${pageHref(page + 1)}#enrolled`}
-                >
+                 prefetch={false}>
                   Next →
                 </Link>
               ) : (

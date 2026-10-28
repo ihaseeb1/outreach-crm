@@ -49,7 +49,7 @@ export function SignupForm() {
             ? "Your account is waiting for an administrator to approve it. You'll be able to sign in once it's approved."
             : "Your account is ready. You can sign in now."}
         </p>
-        <Link className="btn-secondary w-full" href="/login">
+        <Link className="btn-secondary w-full" href="/login" prefetch={false}>
           Go to sign in
         </Link>
       </div>
@@ -116,7 +116,7 @@ export function SignupForm() {
 
       <p className="hint">
         Already have an account?{" "}
-        <Link className="text-[var(--color-brand)] hover:underline" href="/login">
+        <Link className="text-[var(--color-brand)] hover:underline" href="/login" prefetch={false}>
           Sign in
         </Link>
       </p>

@@ -67,7 +67,7 @@ export default async function DiscoveryRunPage({
       <LiveRefresh active={inFlight} />
 
       <div>
-        <Link href="/discovery" className="hint">
+        <Link href="/discovery" className="hint" prefetch={false}>
           ← All runs
         </Link>
         <h1 className="mt-1 text-2xl font-semibold">{run.niche}</h1>

@@ -145,7 +145,7 @@ export function LeadRunsTable({ runs }: { runs: LeadRun[] }) {
                       href="/prospecting"
                       className="text-[var(--color-brand)]"
                       title="View the queued businesses in Prospecting"
-                    >
+                     prefetch={false}>
                       {run.found_count}
                     </Link>
                   ) : (

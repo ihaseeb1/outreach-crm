@@ -265,7 +265,7 @@ export default async function MailboxesPage({
       {!session.workspace.sending_postal_address && (
         <p className="card card-pad text-sm text-[var(--color-warn)]">
           No sending postal address is set, so campaign sends are blocked.{" "}
-          <Link className="text-[var(--color-brand)] hover:underline" href="/settings">
+          <Link className="text-[var(--color-brand)] hover:underline" href="/settings" prefetch={false}>
             Add one in Settings
           </Link>
           .
@@ -363,7 +363,7 @@ export default async function MailboxesPage({
                       <p className="rounded-md bg-amber-50 px-3 py-2 text-xs text-[var(--color-warn)]">
                         Warmup is off for this mailbox, so campaign sending is
                         capped only by the daily limit below. Turn it on in{" "}
-                        <Link className="underline" href="/deliverability">
+                        <Link className="underline" href="/deliverability" prefetch={false}>
                           Deliverability
                         </Link>
                         .

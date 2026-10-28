@@ -14,7 +14,7 @@ export default function SignupPage() {
           <p className="text-sm text-[var(--color-muted)]">
             New signups are not being accepted right now.
           </p>
-          <Link className="btn-secondary w-full" href="/login">
+          <Link className="btn-secondary w-full" href="/login" prefetch={false}>
             Go to sign in
           </Link>
         </div>

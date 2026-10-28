@@ -178,7 +178,7 @@ export default async function DealsPage({
           <button className="btn-primary" type="submit">
             Filter
           </button>
-          <Link className="btn-secondary" href="/deals">
+          <Link className="btn-secondary" href="/deals" prefetch={false}>
             Reset
           </Link>
         </div>
@@ -188,7 +188,7 @@ export default async function DealsPage({
         {deals.length === 0 ? (
           <p className="px-5 py-8 text-center text-sm text-[var(--color-muted)]">
             No deals yet. Open a reply in the{" "}
-            <Link className="text-[var(--color-brand)] hover:underline" href="/inbox">
+            <Link className="text-[var(--color-brand)] hover:underline" href="/inbox" prefetch={false}>
               Inbox
             </Link>{" "}
             and use <strong>Log deal</strong> to record what a publisher quoted.

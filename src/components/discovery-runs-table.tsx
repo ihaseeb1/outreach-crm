@@ -142,7 +142,7 @@ export function DiscoveryRunsTable({ runs }: { runs: DiscoveryRun[] }) {
                   <Link
                     href={`/discovery/${run.id}`}
                     className="font-medium text-[var(--color-brand)]"
-                  >
+                   prefetch={false}>
                     {run.niche}
                   </Link>
                 </td>

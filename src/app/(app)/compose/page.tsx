@@ -47,7 +47,7 @@ export default async function ComposePage() {
       {mailboxes.length === 0 ? (
         <p className="card card-pad text-sm text-[var(--color-muted)]">
           No active mailbox yet.{" "}
-          <Link className="text-[var(--color-brand)] hover:underline" href="/mailboxes">
+          <Link className="text-[var(--color-brand)] hover:underline" href="/mailboxes" prefetch={false}>
             Connect one first
           </Link>
           .
@@ -55,7 +55,7 @@ export default async function ComposePage() {
       ) : contacts.length === 0 ? (
         <p className="card card-pad text-sm text-[var(--color-muted)]">
           No validated contacts yet. Scrape some sites in{" "}
-          <Link className="text-[var(--color-brand)] hover:underline" href="/prospecting">
+          <Link className="text-[var(--color-brand)] hover:underline" href="/prospecting" prefetch={false}>
             Prospecting
           </Link>{" "}
           and run validation.

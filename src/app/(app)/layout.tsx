@@ -42,7 +42,7 @@ export default async function AppLayout({
   return (
     <div className="flex min-h-screen">
       <aside className="hidden w-60 shrink-0 border-r border-[var(--color-line)] bg-[var(--color-surface)] p-4 md:block">
-        <Link href="/dashboard" className="mb-6 block">
+        <Link href="/dashboard" className="mb-6 block" prefetch={false}>
           <span className="text-sm font-semibold">Outreach CRM</span>
           <span className="hint block truncate">{session.workspace.name}</span>
         </Link>
@@ -58,7 +58,7 @@ export default async function AppLayout({
 
       <div className="min-w-0 flex-1">
         <header className="border-b border-[var(--color-line)] bg-[var(--color-surface)] px-6 py-3 md:hidden">
-          <Link href="/dashboard" className="text-sm font-semibold">
+          <Link href="/dashboard" className="text-sm font-semibold" prefetch={false}>
             Outreach CRM
           </Link>
         </header>

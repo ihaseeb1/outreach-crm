@@ -275,7 +275,7 @@ export function PipelineBoard({
                     <Link
                       className="block truncate font-medium text-[var(--color-brand)] hover:underline"
                       href={`/contacts/${card.id}`}
-                    >
+                     prefetch={false}>
                       {card.email}
                     </Link>
                     <p className="truncate text-xs text-[var(--color-muted)]">

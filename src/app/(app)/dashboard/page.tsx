@@ -87,7 +87,7 @@ export default async function DashboardPage() {
               ? "border-[var(--color-danger)] bg-red-50"
               : "border-[var(--color-warn)] bg-amber-50/40"
           }`}
-        >
+         prefetch={false}>
           <p className="text-sm font-semibold">
             {declining.some((alert) => alert.trend.severity === "alert")
               ? `⚠ ${declining.length} mailbox(es) need attention`
@@ -123,7 +123,7 @@ export default async function DashboardPage() {
 
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
         {stats.map((stat) => (
-          <Link key={stat.label} href={stat.href} className="card card-pad hover:border-[var(--color-brand)]">
+          <Link key={stat.label} href={stat.href} className="card card-pad hover:border-[var(--color-brand)]" prefetch={false}>
             <p className="hint">{stat.label}</p>
             <p className="mt-1 text-2xl font-semibold">{stat.value.toLocaleString()}</p>
           </Link>
@@ -149,7 +149,7 @@ export default async function DashboardPage() {
       <section className="card">
         <div className="flex items-center justify-between border-b border-[var(--color-line)] px-5 py-3">
           <h2 className="text-sm font-semibold">Recent scrape jobs</h2>
-          <Link className="text-sm text-[var(--color-brand)] hover:underline" href="/prospecting">
+          <Link className="text-sm text-[var(--color-brand)] hover:underline" href="/prospecting" prefetch={false}>
             New job
           </Link>
         </div>
@@ -267,7 +267,7 @@ function ChecklistItem({
         {!ok && action && (
           <>
             {" — "}
-            <Link className="text-[var(--color-brand)] hover:underline" href={action.href}>
+            <Link className="text-[var(--color-brand)] hover:underline" href={action.href} prefetch={false}>
               {action.label}
             </Link>
           </>

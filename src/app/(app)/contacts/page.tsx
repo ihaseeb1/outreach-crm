@@ -207,7 +207,7 @@ export default async function ContactsPage({
           <button className="btn-primary" type="submit">
             Filter
           </button>
-          <Link className="btn-secondary" href="/contacts">
+          <Link className="btn-secondary" href="/contacts" prefetch={false}>
             Reset
           </Link>
         </div>
@@ -217,7 +217,7 @@ export default async function ContactsPage({
         {contacts.length === 0 ? (
           <p className="px-5 py-8 text-center text-sm text-[var(--color-muted)]">
             No contacts yet. Queue some websites in{" "}
-            <Link className="text-[var(--color-brand)] hover:underline" href="/prospecting">
+            <Link className="text-[var(--color-brand)] hover:underline" href="/prospecting" prefetch={false}>
               Prospecting
             </Link>
             .
@@ -241,12 +241,12 @@ export default async function ContactsPage({
           </span>
           <div className="flex gap-2">
             {page > 1 && (
-              <Link className="btn-secondary" href={pageHref(page - 1)}>
+              <Link className="btn-secondary" href={pageHref(page - 1)} prefetch={false}>
                 Previous
               </Link>
             )}
             {page < totalPages && (
-              <Link className="btn-secondary" href={pageHref(page + 1)}>
+              <Link className="btn-secondary" href={pageHref(page + 1)} prefetch={false}>
                 Next
               </Link>
             )}

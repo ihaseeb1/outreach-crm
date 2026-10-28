@@ -131,7 +131,7 @@ export default async function DeliverabilityPage() {
         <p className="card card-pad text-sm text-[var(--color-warn)]">
           Warmup works by having your mailboxes email each other, so it needs at
           least two.{" "}
-          <Link className="text-[var(--color-brand)] hover:underline" href="/mailboxes">
+          <Link className="text-[var(--color-brand)] hover:underline" href="/mailboxes" prefetch={false}>
             Connect another
           </Link>
           . The more you connect, the less repetitive the pattern looks.

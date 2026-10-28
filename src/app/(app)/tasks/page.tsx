@@ -56,7 +56,7 @@ export default async function TasksPage() {
                   <Link
                     className="text-[var(--color-brand)] hover:underline"
                     href={`/contacts/${task.contact_id}`}
-                  >
+                   prefetch={false}>
                     {task.contacts?.email ?? "contact"}
                   </Link>
                 ) : (

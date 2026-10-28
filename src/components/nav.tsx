@@ -40,7 +40,7 @@ export function SideNav({ items }: { items: NavItem[] }) {
                 ? "bg-blue-50 font-medium text-[var(--color-brand)]"
                 : "text-[var(--color-ink)] hover:bg-[var(--color-canvas)]"
             }`}
-          >
+           prefetch={false}>
             {item.label}
           </Link>
         );

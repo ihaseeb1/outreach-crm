@@ -86,7 +86,7 @@ export default async function DomainPage({
   return (
     <div className="space-y-6">
       <div>
-        <Link className="hint hover:underline" href="/contacts">
+        <Link className="hint hover:underline" href="/contacts" prefetch={false}>
           ← Contacts
         </Link>
         <h1 className="mt-1 text-2xl font-semibold">{domain}</h1>
@@ -142,7 +142,7 @@ export default async function DomainPage({
                       <Link
                         className="font-medium text-[var(--color-brand)] hover:underline"
                         href={`/contacts/${contact.id}`}
-                      >
+                       prefetch={false}>
                         {contact.email}
                       </Link>
                     </td>

@@ -195,7 +195,7 @@ export default async function InboxPage({
                 ? "bg-blue-50 text-[var(--color-brand)]"
                 : "bg-[var(--color-canvas)] text-[var(--color-muted)]"
             }`}
-          >
+           prefetch={false}>
             {tab.label}
           </Link>
         ))}
@@ -218,7 +218,7 @@ export default async function InboxPage({
                     className={`block border-b border-[var(--color-line)] px-4 py-3 hover:bg-[var(--color-canvas)] ${
                       selected?.id === row.id ? "bg-blue-50/60" : ""
                     }`}
-                  >
+                   prefetch={false}>
                     <div className="flex items-baseline justify-between gap-2">
                       <span
                         className={`truncate text-sm ${

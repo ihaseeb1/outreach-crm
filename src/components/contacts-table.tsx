@@ -316,7 +316,7 @@ export function ContactsTable({
                   <Link
                     className="font-medium text-[var(--color-brand)] hover:underline"
                     href={`/contacts/${contact.id}`}
-                  >
+                   prefetch={false}>
                     {contact.email}
                   </Link>
                   {showRestore && contact.archived_at && (
@@ -335,7 +335,7 @@ export function ContactsTable({
                     <Link
                       className="hover:underline"
                       href={`/domains/${encodeURIComponent(contact.domain)}`}
-                    >
+                     prefetch={false}>
                       {contact.domain}
                     </Link>
                   ) : (
