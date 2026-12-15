@@ -8,6 +8,7 @@ import {
   type ResolvedWindow,
 } from "@/campaigns/schedule";
 import {
+  eligibleMailboxes,
   mailboxForContact,
   recordSend,
   type RotationMailbox,
@@ -111,8 +112,28 @@ export async function runCampaignBatch(
   // follow-ups (step >= 2) spend the tick's quota before any first-touch, and
   // so one freshly-enrolled campaign cannot starve the others (spec §2). The
   // ordering is a pure function; see campaigns/priority.ts.
+  //
+  // Egress guard (2026-12-16): mailboxes are loaded BEFORE the due list. When
+  // no mailbox in a campaign's pool is eligible (all resting or at their daily
+  // limit), nothing can send this tick, so the due-list read — and the whole
+  // per-contact claim/read/release walk below — is skipped entirely. With a
+  // 60+ minute shared send gap, most 5-minute ticks are resting ticks; paying
+  // the full walk on each one burned ~3.8 GB/month of Supabase egress and
+  // tripped the free-tier Fair Use restriction. Eligibility is the same pure
+  // in-memory check the send path uses, so send semantics are unchanged.
   const due: CampaignContact[] = [];
+  const mailboxPools = new Map<string, RotationMailbox[]>();
   for (const campaign of sendable) {
+    const mailboxes = await loadMailboxes(supabase, campaign);
+    mailboxPools.set(campaign.id, mailboxes);
+    if (mailboxes.length === 0) {
+      result.notes.push(`${campaign.name}: no usable mailbox`);
+      continue;
+    }
+    if (eligibleMailboxes(mailboxes).length === 0) {
+      result.notes.push(`${campaign.name}: all mailboxes resting or at limit`);
+      continue;
+    }
     const rows = await loadDueContacts(supabase, campaign, budget, ignoreWindow);
     due.push(...rows);
   }
@@ -142,11 +163,27 @@ export async function runCampaignBatch(
             campaign,
             windows.get(campaign.id) ?? resolveWindow(campaign.settings),
             result,
+            mailboxPools.get(campaign.id),
           )
         : null;
       contexts.set(entry.campaign_id, ctx);
     }
     if (!ctx) continue; // no steps or no mailbox — note already recorded
+
+    // Egress guard: resolve the mailbox in memory BEFORE claiming. The claim
+    // RPC, contact read, reply-guard read and release RPC are only paid when
+    // a mailbox can actually send to this contact right now. A resting
+    // assigned mailbox still waits (mailboxForContact semantics unchanged);
+    // the contact simply stays due for the next tick without any queries.
+    const { mailbox: preMailbox } = mailboxForContact(
+      entry.mailbox_id,
+      ctx.mailboxes,
+      { preferHealthy: true },
+    );
+    if (!preMailbox) {
+      result.skipped += 1;
+      continue;
+    }
 
     const { data: claimed } = await supabase.rpc("campaign_contact_claim", {
       contact_row: entry.id,
@@ -242,6 +279,7 @@ async function loadCampaignContext(
   campaign: Campaign,
   window: ResolvedWindow,
   result: CampaignBatchResult,
+  preloadedMailboxes?: RotationMailbox[],
 ): Promise<CampaignContext | null> {
   const steps = await loadSteps(supabase, campaign.id);
   if (steps.length === 0) {
@@ -249,7 +287,7 @@ async function loadCampaignContext(
     return null;
   }
 
-  const mailboxes = await loadMailboxes(supabase, campaign);
+  const mailboxes = preloadedMailboxes ?? (await loadMailboxes(supabase, campaign));
   if (mailboxes.length === 0) {
     result.notes.push(`${campaign.name}: no usable mailbox`);
     return null;
@@ -298,9 +336,11 @@ async function processCampaignContact(
     return "completed";
   }
 
+  // Only the fields the send path reads (contactVars + addressing) —
+  // contacts.* also ships meta/notes on every send (egress guard 2026-12-16).
   const { data: contactRow } = await supabase
     .from("contacts")
-    .select("*")
+    .select("id, email, first_name, last_name, website, domain, phone")
     .eq("id", entry.contact_id)
     .maybeSingle();
 
@@ -694,9 +734,11 @@ async function loadMailboxes(
   // the is_warmup flag or the recorded kind says so (the flag is a
   // best-effort follow-up write; the kind is written at insert).
   const outreachSentByMailbox = new Map<string, number>();
+  // Project only meta.kind instead of shipping every full meta blob
+  // (egress guard 2026-12-16 — same warmup test, ~80% fewer bytes).
   const { data: sentRows } = await supabase
     .from("messages")
-    .select("mailbox_id, is_warmup, meta")
+    .select("mailbox_id, is_warmup, kind:meta->>kind")
     .eq("workspace_id", campaign.workspace_id)
     .eq("direction", "outbound")
     .eq("status", "sent")
@@ -708,10 +750,10 @@ async function loadMailboxes(
   for (const row of (sentRows ?? []) as {
     mailbox_id: string | null;
     is_warmup: boolean | null;
-    meta: Record<string, unknown> | null;
+    kind: string | null;
   }[]) {
     if (!row.mailbox_id) continue;
-    const isWarmup = row.is_warmup === true || row.meta?.kind === "warmup";
+    const isWarmup = row.is_warmup === true || row.kind === "warmup";
     if (isWarmup) continue;
     outreachSentByMailbox.set(
       row.mailbox_id,

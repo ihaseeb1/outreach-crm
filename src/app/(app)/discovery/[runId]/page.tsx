@@ -27,9 +27,14 @@ export default async function DiscoveryRunPage({
   const { runId } = await params;
   const supabase = await createSupabaseServerClient();
 
+  // Explicit columns (egress guard 2026-12-16): this page auto-refreshes
+  // while a run is in flight, and select("*") shipped the queries jsonb and
+  // full site rows (description/meta included) on every refresh.
   const { data: runData } = await supabase
     .from("discovery_runs")
-    .select("*")
+    .select(
+      "id, niche, geo, status, engines, error, total_queries, processed_queries, found_count",
+    )
     .eq("workspace_id", session.workspace.id)
     .eq("id", runId)
     .maybeSingle();
@@ -39,7 +44,9 @@ export default async function DiscoveryRunPage({
 
   const { data: siteData } = await supabase
     .from("discovered_sites")
-    .select("*")
+    .select(
+      "id, root_domain, guest_post_url, matched_footprint, best_position, opportunity_score, status, pushed_website_id",
+    )
     .eq("workspace_id", session.workspace.id)
     .eq("run_id", runId)
     .order("opportunity_score", { ascending: false, nullsFirst: false })

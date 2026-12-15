@@ -98,7 +98,7 @@ async function runFastLane(supabase: SupabaseClient): Promise<void> {
   // The live outreach loop. No 60s function budget here, so inbound can cover
   // every mailbox in one pass instead of a few at a time.
   await step(supabase, null, () =>
-    syncSuppressedCampaignContacts(supabase, { limit: 200 }),
+    syncSuppressedCampaignContacts(supabase, { limit: 50 }),
   );
   await step(supabase, "campaigns", () => runCampaignBatch(supabase, { limit: 60 }));
   await step(supabase, "warmup", () => runWarmupBatch(supabase));

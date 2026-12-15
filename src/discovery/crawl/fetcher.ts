@@ -53,9 +53,27 @@ async function readCache(
   ttl: number,
 ): Promise<FetchOutcome | null> {
   try {
+    // Freshness probe first (egress guard 2026-12-16): an expired entry used
+    // to transfer its full HTML body and then be discarded. Only fetch the
+    // body once the entry is known fresh.
+    const { data: probe, error: probeError } = await supabase
+      .from("crawl_cache")
+      .select("fetched_at, ttl_seconds")
+      .eq("url", url)
+      .maybeSingle();
+    if (probeError || !probe) return null;
+
+    const probeRow = probe as {
+      fetched_at: string;
+      ttl_seconds: number | null;
+    };
+    const age = (Date.now() - Date.parse(probeRow.fetched_at)) / 1000;
+    const maxAge = probeRow.ttl_seconds ?? ttl;
+    if (age > maxAge) return null;
+
     const { data, error } = await supabase
       .from("crawl_cache")
-      .select("status_int, body, fetched_at, ttl_seconds")
+      .select("status_int, body")
       .eq("url", url)
       .maybeSingle();
     if (error || !data) return null;
@@ -63,14 +81,8 @@ async function readCache(
     const row = data as {
       status_int: number | null;
       body: string | null;
-      fetched_at: string;
-      ttl_seconds: number | null;
     };
     if (row.body == null) return null;
-
-    const age = (Date.now() - Date.parse(row.fetched_at)) / 1000;
-    const maxAge = row.ttl_seconds ?? ttl;
-    if (age > maxAge) return null;
 
     return {
       ok: true,

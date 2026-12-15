@@ -11,7 +11,7 @@ import { useRouter } from "next/navigation";
  */
 export function LiveRefresh({
   active,
-  intervalMs = 4000,
+  intervalMs = 20000,
 }: {
   active: boolean;
   intervalMs?: number;
@@ -20,7 +20,20 @@ export function LiveRefresh({
 
   useEffect(() => {
     if (!active) return;
-    const id = setInterval(() => router.refresh(), intervalMs);
+    // Egress guard (2026-12-16): every refresh re-runs the whole server
+    // page (hundreds of KB of Supabase reads). At 4s an open run page burned
+    // ~0.5 GB/hour. 20s still feels live, hidden tabs skip refreshes, and
+    // polling stops after ~30 minutes — a manual reload resumes it.
+    let refreshes = 0;
+    const id = setInterval(() => {
+      if (document.hidden) return;
+      refreshes += 1;
+      if (refreshes > 90) {
+        clearInterval(id);
+        return;
+      }
+      router.refresh();
+    }, intervalMs);
     return () => clearInterval(id);
   }, [active, intervalMs, router]);
 

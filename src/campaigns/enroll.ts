@@ -174,10 +174,15 @@ export async function syncSuppressedCampaignContacts(
 ): Promise<{ stopped: number }> {
   const limit = options.limit ?? 200;
 
+  // Soonest-due first (egress guard 2026-12-16): without an order the same
+  // arbitrary rows were re-read every tick. Only the next-to-send contacts'
+  // status matters before the next tick; canSend() hard-blocks suppressed
+  // sends regardless, so nothing can slip through.
   let query = supabase
     .from("campaign_contacts")
     .select("id, workspace_id, contact_id, contacts!inner(email)")
     .in("status", ["pending", "active"])
+    .order("next_send_at", { ascending: true, nullsFirst: false })
     .limit(limit);
 
   if (options.workspaceId) query = query.eq("workspace_id", options.workspaceId);
