@@ -21,6 +21,23 @@ export const dynamic = "force-dynamic";
  * authenticated role, so a request-scoped client cannot load a provider.
  */
 export async function GET(request: Request) {
+  try {
+    return await listStarred(request);
+  } catch (error) {
+    console.error("GET /api/mailboxes/starred failed:", error);
+    return NextResponse.json(
+      {
+        error:
+          error instanceof Error
+            ? error.message
+            : "Loading starred mail failed unexpectedly.",
+      },
+      { status: 500 },
+    );
+  }
+}
+
+async function listStarred(request: Request) {
   const session = await getSession();
   if (!session) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
@@ -45,15 +62,29 @@ export async function GET(request: Request) {
   const mailboxes = (data ?? []) as Mailbox[];
   const startedAt = Date.now();
 
-  // All at once, and capped: IMAP is waiting, and the request has to answer
-  // inside the same 60s ceiling everything else lives under.
+  // All at once, and capped to the dashboard host's real ceiling: on
+  // Netlify's free tier the function is killed at 10s (cold start
+  // included), so the old 25s/40s budgets guaranteed an empty-body 500
+  // here. Six seconds per mailbox, in parallel, answers inside it.
   const settled = await Promise.all(
     mailboxes.map(async (mailbox) => {
-      if (Date.now() - startedAt > 40_000) {
+      if (Date.now() - startedAt > 7_000) {
         return { mailbox: mailbox.email, error: "Skipped — ran out of time.", messages: [] };
       }
 
-      const loaded = await loadMailboxProvider(supabase, mailbox.id);
+      let loaded;
+      try {
+        loaded = await loadMailboxProvider(supabase, mailbox.id);
+      } catch (error) {
+        // Decrypting stored credentials can throw (e.g. APP_ENCRYPTION_KEY
+        // missing on this host); one mailbox's failure must not sink the
+        // whole response.
+        return {
+          mailbox: mailbox.email,
+          error: error instanceof Error ? error.message : String(error),
+          messages: [],
+        };
+      }
       if (!loaded) {
         return { mailbox: mailbox.email, error: "No stored credentials.", messages: [] };
       }
@@ -61,11 +92,11 @@ export async function GET(request: Request) {
       try {
         const found = await Promise.race([
           loaded.provider.fetchFlagged({ limit: perMailbox }),
-          new Promise<null>((resolve) => setTimeout(() => resolve(null), 25_000)),
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 6_000)),
         ]);
 
         if (!found) {
-          return { mailbox: mailbox.email, error: "Timed out after 25s.", messages: [] };
+          return { mailbox: mailbox.email, error: "Timed out after 6s.", messages: [] };
         }
 
         return {
