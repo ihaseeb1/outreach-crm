@@ -1,3 +1,4 @@
+import { MailboxMonitor } from "@/components/mailbox-monitor";
 import {
   ReportMailboxTable,
   type ReportMailboxRow,
@@ -15,6 +16,7 @@ import { loadDealSummaries } from "@/deals/query";
 import { MAX_REPORT_MAILBOX_WINDOW } from "@/mailboxes/volume";
 import { buildFunnel, formatPercent } from "@/reports/metrics";
 import { loadReportData } from "@/reports/data";
+import { loadMailboxMonitor } from "@/reports/monitor";
 import {
   parseReportBucket,
   parseReportRange,
@@ -58,6 +60,7 @@ export default async function ReportsPage({
     { data: activityRows },
     contactedResult,
     lifetime,
+    monitorRows,
   ] = await Promise.all([
     // Headline figures, the chart, and per-mailbox volume — all counted in the
     // database (migration 0013) so nothing is capped at 1000 rows any more.
@@ -102,6 +105,9 @@ export default async function ReportsPage({
       .eq("workspace_id", workspaceId)
       .neq("pipeline_stage", "new"),
     loadLifetimeTotals(supabase, workspaceId),
+    // Per-mailbox monitor: active/healthy state and today's new /
+    // follow-up / warmup sends against each daily limit (0032/0033).
+    loadMailboxMonitor(supabase, workspaceId),
   ]);
 
   const series = report.series;
@@ -396,6 +402,8 @@ export default async function ReportsPage({
           ))}
         </div>
       </section>
+
+      <MailboxMonitor rows={monitorRows} />
 
       <ReportMailboxTable mailboxes={mailboxRowsForTable} volumes={volumes} />
 

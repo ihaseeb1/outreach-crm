@@ -36,6 +36,50 @@ function dueTime(row: Prioritizable): number {
 }
 
 /**
+ * First-touch reserve — the floor under new outreach.
+ *
+ * Follow-ups outrank first touches (tier 1 before tier 2), which is
+ * right until the follow-up backlog alone exceeds a day's quota: then
+ * first touches starve indefinitely and the pipeline quietly stops
+ * growing (owner report 2026-12-16: mailboxes sending follow-ups only,
+ * no new email). The reserve fixes that without inverting the priority:
+ * each mailbox keeps `step1Reserve` of its daily outreach slots for
+ * step-1 sends. A follow-up may spend into the reserve only when no due
+ * step-1 work exists that this mailbox could serve — the reserve is a
+ * floor under new sends, never idle capacity.
+ */
+export const STEP1_RESERVE = 5;
+
+/** Reserve for a mailbox whose whole outreach cap is small. */
+export function step1ReserveFor(outreachCap: number): number {
+  const cap = Math.max(0, Math.floor(outreachCap));
+  if (cap === 0) return 0;
+  return Math.min(STEP1_RESERVE, Math.max(1, Math.floor(cap / 3)));
+}
+
+/**
+ * May a follow-up send from this mailbox right now?
+ *
+ * `followupsSentToday` counts step >= 2 sends only. Once follow-ups
+ * have spent everything except the reserve, further follow-ups wait —
+ * unless no step-1 send is waiting that this mailbox could take, in
+ * which case holding the slots would waste the day's limit.
+ */
+export function followupMaySend(input: {
+  followupsSentToday: number;
+  /** The mailbox's outreach cap for today (after the warmup split). */
+  outreachCap: number;
+  /** A due step-1 contact exists whose campaign pool includes this mailbox. */
+  step1Servable: boolean;
+}): boolean {
+  const cap = Math.max(0, Math.floor(input.outreachCap));
+  if (cap === 0) return false;
+  if (!input.step1Servable) return true;
+  const followupAllowance = cap - step1ReserveFor(cap);
+  return Math.max(0, Math.floor(input.followupsSentToday)) < followupAllowance;
+}
+
+/**
  * Orders due contacts so follow-ups consume quota before new first-touch
  * sends, and so no single campaign starves the others within a tier.
  *

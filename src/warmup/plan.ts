@@ -3,6 +3,7 @@
  * the parts most worth pinning down in tests, since getting them wrong means
  * either a volume spike (which providers punish) or a warmup that never grows.
  */
+import { startOfWorkspaceDay } from "@/lib/datetime";
 
 export interface RampInput {
   current: number;
@@ -123,16 +124,92 @@ export function effectiveOutreachLimit(input: {
   warmupEnabled: boolean;
   /** Slots reserved for warmup — the warmup goal for the day. */
   warmupTargetDailyVolume: number;
+  /** Warmup sends so far today. Defaults to sentTodayTotal - outreachSentToday. */
+  warmupSentToday?: number;
+  /** Later of last_send_at / last_warmup_at — the shared send clock. */
+  lastSharedSendAt?: string | null;
+  /** The mailbox's minimum inter-send gap; slots are spaced by it. */
+  minGapSeconds?: number;
+  now?: Date;
 }): number {
   const total = Math.max(0, Math.floor(input.dailyLimit));
   const sentTotal = Math.max(0, Math.floor(input.sentTodayTotal));
   const outreachSent = Math.max(0, Math.floor(input.outreachSentToday));
-  const outreachCap = input.warmupEnabled
-    ? Math.max(0, total - Math.max(0, Math.floor(input.warmupTargetDailyVolume)))
-    : total;
+  const warmupSent = Math.max(
+    0,
+    Math.floor(input.warmupSentToday ?? sentTotal - outreachSent),
+  );
+  const reserve = input.warmupEnabled
+    ? warmupReserveSlots({
+        warmupTargetDailyVolume: input.warmupTargetDailyVolume,
+        warmupSentToday: warmupSent,
+        lastSharedSendAt: input.lastSharedSendAt ?? null,
+        minGapSeconds: input.minGapSeconds ?? 3600,
+        now: input.now ?? new Date(),
+      })
+    : 0;
+  const outreachCap = Math.max(0, total - warmupSent - reserve);
   const outreachLeft = Math.max(0, outreachCap - outreachSent);
   const totalLeft = Math.max(0, total - sentTotal);
   return sentTotal + Math.min(outreachLeft, totalLeft);
+}
+
+/**
+ * How many of today's remaining shared slots stay reserved for warmup.
+ *
+ * Warmup sends interleaved with outreach through the day (owner,
+ * 2026-12-16) — never bunched at the end — so the reserve is not a
+ * clock-time release. It holds exactly the slots warmup still needs
+ * *and can still reach*: as the Pakistan day runs out, slots warmup
+ * cannot physically use (not enough gap-spaced moments left before
+ * midnight) stop being reserved and convert to outreach, so the daily
+ * limit completes instead of dying at 17/20 because warmup only
+ * managed 2 of its 5. While enough slots remain, the full remaining
+ * warmup goal is reserved and warmup keeps claiming its share of the
+ * day's slots as they come.
+ *
+ * Mirrored in `mailbox_reserve_send` (migration 0033) so the database
+ * guard and the engine agree slot for slot.
+ */
+export function warmupReserveSlots(input: {
+  warmupTargetDailyVolume: number;
+  warmupSentToday: number;
+  lastSharedSendAt: string | null;
+  minGapSeconds: number;
+  now: Date;
+}): number {
+  const needed = Math.max(
+    0,
+    Math.floor(input.warmupTargetDailyVolume) -
+      Math.max(0, Math.floor(input.warmupSentToday)),
+  );
+  if (needed === 0) return 0;
+  return Math.min(needed, sharedSlotsRemainingToday(input));
+}
+
+/**
+ * Gap-spaced send moments left in this Pakistan day, counting the next
+ * slot the shared clock allows. The day ends at Pakistan midnight; a
+ * slot must start before then. Uses the minimum gap (the mailbox may
+ * rest longer, never shorter), so this is the most sends that could
+ * still fit — the conservative count for reserving warmup's share.
+ */
+export function sharedSlotsRemainingToday(input: {
+  lastSharedSendAt: string | null;
+  minGapSeconds: number;
+  now: Date;
+}): number {
+  // Floored at 1 hour, matching the database reserve floor (0028/0033).
+  const gapMs = Math.max(3600, Math.floor(input.minGapSeconds)) * 1000;
+  const dayEndMs = startOfWorkspaceDay(input.now).getTime() + 86_400_000;
+  const lastMs = input.lastSharedSendAt
+    ? Date.parse(input.lastSharedSendAt)
+    : NaN;
+  const nextSlotMs = Number.isFinite(lastMs)
+    ? Math.max(input.now.getTime(), lastMs + gapMs)
+    : input.now.getTime();
+  if (nextSlotMs >= dayEndMs) return 0;
+  return 1 + Math.floor((dayEndMs - 1 - nextSlotMs) / gapMs);
 }
 
 export interface PeerCandidate {

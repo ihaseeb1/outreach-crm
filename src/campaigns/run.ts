@@ -9,11 +9,12 @@ import {
 } from "@/campaigns/schedule";
 import {
   eligibleMailboxes,
+  lastSharedSendAt,
   mailboxForContact,
   recordSend,
   type RotationMailbox,
 } from "@/campaigns/rotation";
-import { orderByPriority } from "@/campaigns/priority";
+import { followupMaySend, orderByPriority } from "@/campaigns/priority";
 import { effectiveOutreachLimit, sendingAllowance } from "@/warmup/plan";
 import { startOfWorkspaceDay, workspaceDay } from "@/lib/datetime";
 import { contactVars, renderTemplate } from "@/mail/template";
@@ -122,15 +123,15 @@ export async function runCampaignBatch(
   // tripped the free-tier Fair Use restriction. Eligibility is the same pure
   // in-memory check the send path uses, so send semantics are unchanged.
   const due: CampaignContact[] = [];
-  const mailboxPools = new Map<string, RotationMailbox[]>();
+  const mailboxPools = new Map<string, MailboxPool>();
   for (const campaign of sendable) {
-    const mailboxes = await loadMailboxes(supabase, campaign);
-    mailboxPools.set(campaign.id, mailboxes);
-    if (mailboxes.length === 0) {
+    const pool = await loadMailboxes(supabase, campaign);
+    mailboxPools.set(campaign.id, pool);
+    if (pool.mailboxes.length === 0) {
       result.notes.push(`${campaign.name}: no usable mailbox`);
       continue;
     }
-    if (eligibleMailboxes(mailboxes).length === 0) {
+    if (eligibleMailboxes(pool.mailboxes).length === 0) {
       result.notes.push(`${campaign.name}: all mailboxes resting or at limit`);
       continue;
     }
@@ -138,6 +139,30 @@ export async function runCampaignBatch(
     due.push(...rows);
   }
   const ordered = orderByPriority(due);
+
+  // First-touch reserve bookkeeping (priority.ts): which due step-1
+  // contacts remain unserved, so a follow-up can tell whether holding
+  // its mailbox's reserve slots would waste them. A step-1 contact is
+  // "servable" by a mailbox when its campaign's pool includes it.
+  const step1DueByCampaign = new Map<string, number>();
+  for (const entry of ordered) {
+    if (entry.current_step === 0) {
+      step1DueByCampaign.set(
+        entry.campaign_id,
+        (step1DueByCampaign.get(entry.campaign_id) ?? 0) + 1,
+      );
+    }
+  }
+  const step1ServableBy = (mailboxId: string): boolean => {
+    for (const [campaignId, count] of step1DueByCampaign) {
+      if (count <= 0) continue;
+      const pool = mailboxPools.get(campaignId);
+      if (pool?.mailboxes.some((mailbox) => mailbox.id === mailboxId)) {
+        return true;
+      }
+    }
+    return false;
+  };
 
   // Second pass: process in priority order until the tick's send budget is
   // spent. Per-campaign resources (steps, mailboxes, sending config) are loaded
@@ -178,11 +203,32 @@ export async function runCampaignBatch(
     const { mailbox: preMailbox } = mailboxForContact(
       entry.mailbox_id,
       ctx.mailboxes,
-      { preferHealthy: true },
+      { preferHealthy: true, followupDueAt: entry.next_send_at },
     );
     if (!preMailbox) {
       result.skipped += 1;
       continue;
+    }
+
+    // First-touch reserve: a follow-up that would spend its mailbox's
+    // last reserved slots waits while a due step-1 send could use them.
+    // The contact stays due; the step-1 send later in this same ordered
+    // batch (or the next tick) takes the slot, and the follow-up sends
+    // once the reserve is no longer needed. Manual "send now" bypasses
+    // this — a human pressing send has made the call.
+    if (entry.current_step >= 1 && !ignoreWindow) {
+      const tier = ctx.tiers.get(preMailbox.id);
+      if (
+        tier &&
+        !followupMaySend({
+          followupsSentToday: tier.followupsSentToday,
+          outreachCap: tier.outreachCap,
+          step1Servable: step1ServableBy(preMailbox.id),
+        })
+      ) {
+        result.skipped += 1;
+        continue;
+      }
     }
 
     const { data: claimed } = await supabase.rpc("campaign_contact_claim", {
@@ -196,6 +242,7 @@ export async function runCampaignBatch(
       entry,
       steps: ctx.steps,
       mailboxes: ctx.mailboxes,
+      tiers: ctx.tiers,
       window: ctx.window,
       postalAddress: ctx.postalAddress,
       tracking: ctx.tracking,
@@ -205,6 +252,12 @@ export async function runCampaignBatch(
       case "sent":
         result.sent += 1;
         remaining -= 1;
+        if (entry.current_step === 0) {
+          step1DueByCampaign.set(
+            entry.campaign_id,
+            Math.max(0, (step1DueByCampaign.get(entry.campaign_id) ?? 0) - 1),
+          );
+        }
         break;
       case "completed":
         result.completed += 1;
@@ -261,11 +314,27 @@ async function loadDueContacts(
   return (data ?? []) as CampaignContact[];
 }
 
+/** Per-mailbox send tiers for today, for the first-touch reserve. */
+export interface MailboxTierCounts {
+  /** Step-1 sends today. */
+  newSentToday: number;
+  /** Step >= 2 sends today. */
+  followupsSentToday: number;
+  /** Outreach cap today after the warmup split (new + follow-ups). */
+  outreachCap: number;
+}
+
+export interface MailboxPool {
+  mailboxes: RotationMailbox[];
+  tiers: Map<string, MailboxTierCounts>;
+}
+
 interface CampaignContext {
   campaign: Campaign;
   window: ResolvedWindow;
   steps: SequenceStep[];
   mailboxes: RotationMailbox[];
+  tiers: Map<string, MailboxTierCounts>;
   postalAddress: string | null;
   tracking: TrackingMode;
 }
@@ -279,7 +348,7 @@ async function loadCampaignContext(
   campaign: Campaign,
   window: ResolvedWindow,
   result: CampaignBatchResult,
-  preloadedMailboxes?: RotationMailbox[],
+  preloadedPool?: MailboxPool,
 ): Promise<CampaignContext | null> {
   const steps = await loadSteps(supabase, campaign.id);
   if (steps.length === 0) {
@@ -287,8 +356,8 @@ async function loadCampaignContext(
     return null;
   }
 
-  const mailboxes = preloadedMailboxes ?? (await loadMailboxes(supabase, campaign));
-  if (mailboxes.length === 0) {
+  const pool = preloadedPool ?? (await loadMailboxes(supabase, campaign));
+  if (pool.mailboxes.length === 0) {
     result.notes.push(`${campaign.name}: no usable mailbox`);
     return null;
   }
@@ -298,7 +367,15 @@ async function loadCampaignContext(
     campaign.workspace_id,
   );
 
-  return { campaign, window, steps, mailboxes, postalAddress, tracking };
+  return {
+    campaign,
+    window,
+    steps,
+    mailboxes: pool.mailboxes,
+    tiers: pool.tiers,
+    postalAddress,
+    tracking,
+  };
 }
 
 type ContactOutcome = "sent" | "completed" | "stopped" | "failed" | "skipped";
@@ -308,6 +385,7 @@ interface ProcessInput {
   entry: CampaignContact;
   steps: SequenceStep[];
   mailboxes: RotationMailbox[];
+  tiers: Map<string, MailboxTierCounts>;
   window: ResolvedWindow;
   postalAddress: string | null;
   tracking: TrackingMode;
@@ -405,7 +483,7 @@ async function processCampaignContact(
     return "stopped";
   }
 
-  const { mailbox, waiting, switched } = mailboxForContact(
+  const { mailbox, waiting, switched, switchReason } = mailboxForContact(
     entry.mailbox_id,
     mailboxes,
     // Health protection 2026-10-03: prefer healthy mailboxes; warning-health
@@ -413,7 +491,7 @@ async function processCampaignContact(
     // (preferHealthy: false) after 41 bounces in one day pushed 9 mailboxes
     // to warning and 2 to paused — pushing cold outreach through warning
     // boxes worsens their reputation.
-    { preferHealthy: true },
+    { preferHealthy: true, followupDueAt: entry.next_send_at },
   );
   if (!mailbox) {
     // Either every mailbox is at its limit / resting, or the assigned one is.
@@ -424,8 +502,9 @@ async function processCampaignContact(
   void waiting;
 
   if (switched) {
-    // The mailbox this contact was on is paused or gone. The send below writes
-    // the new mailbox_id, so every later step follows it too.
+    // The mailbox this contact was on is paused/gone, or this step is
+    // long overdue and that mailbox is at today's cap. The send below
+    // writes the new mailbox_id, so every later step follows it too.
     await logActivity(supabase, {
       workspaceId: campaign.workspace_id,
       action: "campaign.mailbox_switched",
@@ -436,7 +515,10 @@ async function processCampaignContact(
         step: stepNumber,
         from_mailbox: entry.mailbox_id,
         to_mailbox: mailbox.id,
-        reason: "previous mailbox unavailable — paused, deactivated or removed",
+        reason:
+          switchReason === "overdue_daily_cap"
+            ? "follow-up overdue 48h+ and previous mailbox at its daily cap"
+            : "previous mailbox unavailable — paused, deactivated or removed",
       },
     });
   }
@@ -481,6 +563,11 @@ async function processCampaignContact(
     // Write the send back into the pool before the loop picks again, or this
     // mailbox stays eligible for the rest of the batch and takes every contact.
     recordSend(mailbox);
+    const tier = input.tiers.get(mailbox.id);
+    if (tier) {
+      if (stepNumber === 1) tier.newSentToday += 1;
+      else tier.followupsSentToday += 1;
+    }
 
     const nextStep = steps.find(
       (candidate) => candidate.step_number === stepNumber + 1,
@@ -557,8 +644,8 @@ export async function sendCampaignContactNow(
 
   const steps = await loadSteps(supabase, campaign.id);
   if (steps.length === 0) return { ok: false, error: "Campaign has no sequence steps." };
-  const mailboxes = await loadMailboxes(supabase, campaign);
-  if (mailboxes.length === 0) {
+  const pool = await loadMailboxes(supabase, campaign);
+  if (pool.mailboxes.length === 0) {
     return { ok: false, error: "No active mailbox to send from." };
   }
   const { postalAddress, tracking } = await fetchSendingConfig(
@@ -578,7 +665,8 @@ export async function sendCampaignContactNow(
     campaign,
     entry,
     steps,
-    mailboxes,
+    mailboxes: pool.mailboxes,
+    tiers: pool.tiers,
     window: resolveWindow(campaign.settings),
     postalAddress,
     tracking,
@@ -684,7 +772,7 @@ async function loadSteps(
 async function loadMailboxes(
   supabase: SupabaseClient,
   campaign: Campaign,
-): Promise<RotationMailbox[]> {
+): Promise<MailboxPool> {
   let query = supabase
     .from("mailboxes")
     .select(
@@ -700,7 +788,7 @@ async function loadMailboxes(
 
   const { data } = await query;
   const mailboxes = (data ?? []) as RotationMailbox[];
-  if (mailboxes.length === 0) return mailboxes;
+  if (mailboxes.length === 0) return { mailboxes, tiers: new Map() };
 
   // Hold real sending to what warmup has actually reached. Rotation already
   // works off daily_limit, so folding the allowance into that field keeps the
@@ -729,16 +817,18 @@ async function loadMailboxes(
     ]),
   );
 
-  // Outreach sends so far today (Pakistan day), per mailbox — needed for
-  // the outreach/warmup split below. A send counts as warmup when either
-  // the is_warmup flag or the recorded kind says so (the flag is a
+  // Sends so far today (Pakistan day), per mailbox, split warmup /
+  // step-1 / follow-up — needed for the outreach/warmup split and the
+  // first-touch reserve below. A send counts as warmup when either the
+  // is_warmup flag or the recorded kind says so (the flag is a
   // best-effort follow-up write; the kind is written at insert).
-  const outreachSentByMailbox = new Map<string, number>();
+  const tiers = new Map<string, MailboxTierCounts>();
+  const warmupSentByMailbox = new Map<string, number>();
   // Project only meta.kind instead of shipping every full meta blob
   // (egress guard 2026-12-16 — same warmup test, ~80% fewer bytes).
   const { data: sentRows } = await supabase
     .from("messages")
-    .select("mailbox_id, is_warmup, kind:meta->>kind")
+    .select("mailbox_id, is_warmup, step_number, kind:meta->>kind")
     .eq("workspace_id", campaign.workspace_id)
     .eq("direction", "outbound")
     .eq("status", "sent")
@@ -750,40 +840,63 @@ async function loadMailboxes(
   for (const row of (sentRows ?? []) as {
     mailbox_id: string | null;
     is_warmup: boolean | null;
+    step_number: number | null;
     kind: string | null;
   }[]) {
     if (!row.mailbox_id) continue;
     const isWarmup = row.is_warmup === true || row.kind === "warmup";
-    if (isWarmup) continue;
-    outreachSentByMailbox.set(
-      row.mailbox_id,
-      (outreachSentByMailbox.get(row.mailbox_id) ?? 0) + 1,
-    );
+    if (isWarmup) {
+      warmupSentByMailbox.set(
+        row.mailbox_id,
+        (warmupSentByMailbox.get(row.mailbox_id) ?? 0) + 1,
+      );
+      continue;
+    }
+    const tier =
+      tiers.get(row.mailbox_id) ??
+      ({ newSentToday: 0, followupsSentToday: 0, outreachCap: 0 } satisfies MailboxTierCounts);
+    if (row.step_number === 1) tier.newSentToday += 1;
+    else if ((row.step_number ?? 0) >= 2) tier.followupsSentToday += 1;
+    tiers.set(row.mailbox_id, tier);
   }
 
   const today = workspaceDay();
-  return mailboxes.map((mailbox) => {
+  const now = new Date();
+  const adjusted = mailboxes.map((mailbox) => {
     const warmup = warmupByMailbox.get(mailbox.id) ?? null;
     const allowance = sendingAllowance(
       mailbox.daily_limit,
       warmup,
       mailbox.health_status,
     );
+    const sentTodayTotal =
+      mailbox.sent_today_date === today ? mailbox.sent_today : 0;
+    const tier =
+      tiers.get(mailbox.id) ??
+      ({ newSentToday: 0, followupsSentToday: 0, outreachCap: 0 } satisfies MailboxTierCounts);
+    const outreachSentToday = tier.newSentToday + tier.followupsSentToday;
     // Split the shared daily limit (owner decision 2026-10-21: 15 outreach
-    // + 5 warmup of the 20/day total): reserve the warmup goal's slots so
-    // outreach can never eat them, however early in the day it runs.
-    return {
-      ...mailbox,
-      daily_limit: effectiveOutreachLimit({
-        dailyLimit: allowance,
-        sentTodayTotal:
-          mailbox.sent_today_date === today ? mailbox.sent_today : 0,
-        outreachSentToday: outreachSentByMailbox.get(mailbox.id) ?? 0,
-        warmupEnabled: warmup?.enabled ?? false,
-        warmupTargetDailyVolume: warmup?.targetDailyVolume ?? 0,
-      }),
-    };
+    // + 5 warmup of the 20/day total): reserve the warmup slots warmup
+    // can still reach today, interleaved with outreach through the day;
+    // slots warmup cannot reach convert to outreach so the limit
+    // completes (warmupReserveSlots).
+    const effective = effectiveOutreachLimit({
+      dailyLimit: allowance,
+      sentTodayTotal,
+      outreachSentToday,
+      warmupEnabled: warmup?.enabled ?? false,
+      warmupTargetDailyVolume: warmup?.targetDailyVolume ?? 0,
+      warmupSentToday: warmupSentByMailbox.get(mailbox.id) ?? 0,
+      lastSharedSendAt: lastSharedSendAt(mailbox),
+      minGapSeconds: mailbox.min_gap_seconds,
+      now,
+    });
+    tier.outreachCap = outreachSentToday + Math.max(0, effective - sentTodayTotal);
+    tiers.set(mailbox.id, tier);
+    return { ...mailbox, daily_limit: effective };
   });
+
+  return { mailboxes: adjusted, tiers };
 }
 
 interface ThreadAnchor {

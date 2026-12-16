@@ -60,10 +60,20 @@ import {
   type RotationMailbox,
 } from "../src/campaigns/rotation";
 import { copyName } from "../src/campaigns/duplicate";
-import { orderByPriority, sendTier } from "../src/campaigns/priority";
+import {
+  followupMaySend,
+  orderByPriority,
+  sendTier,
+  step1ReserveFor,
+} from "../src/campaigns/priority";
+import {
+  classifyMailbox,
+  type MailboxMonitorRow,
+} from "../src/reports/monitor";
 import { blockerReason, type BlockerInput } from "../src/campaigns/blockers";
 import { cleanupStatuses, isCleanable } from "../src/campaigns/cleanup";
 import { parseArchiveView } from "../src/lib/contact-archive";
+import { workspaceDay } from "../src/lib/datetime";
 import {
   crawlableUrl,
   isBlockedHost,
@@ -184,6 +194,8 @@ import {
 } from "../src/warmup/content";
 import {
   effectiveOutreachLimit,
+  sharedSlotsRemainingToday,
+  warmupReserveSlots,
   nextVolume,
   pickPeer,
   poolIsViable,
@@ -815,10 +827,15 @@ test("shared send slot: a recent warmup rests outreach, and vice versa", () => {
 
 test("outreach/warmup split reserves the warmup slots", () => {
   // 20/day total, warmup goal 5 -> outreach cap 15 (owner 2026-10-21).
+  // Midday Pakistan time, last send an hour ago: plenty of gap-spaced
+  // slots remain, so the full warmup goal stays reserved.
   const base = {
     dailyLimit: 20,
     warmupEnabled: true,
     warmupTargetDailyVolume: 5,
+    lastSharedSendAt: "2026-12-16T06:00:00Z",
+    minGapSeconds: 3600,
+    now: new Date("2026-12-16T07:00:00Z"),
   };
   // Nothing sent: synthetic limit 15 (rotation: 15 - 0 = 15 slots left).
   assert.equal(
@@ -845,6 +862,104 @@ test("outreach/warmup split reserves the warmup slots", () => {
       outreachSentToday: 3,
     }),
     20,
+  );
+});
+
+test("warmup slots warmup cannot reach convert to outreach late in the day", () => {
+  // 22:30 PKT (17:30Z), warmup managed 2 of 5, last send 21:30 PKT.
+  // Slots left: 22:30 and 23:30 PKT — 2, not the 3 warmup still needs.
+  // Reserve holds 2 (warmup keeps its reachable share, interleaved),
+  // outreach cap rises to 16 so the day can still total 20.
+  const late = {
+    dailyLimit: 20,
+    warmupEnabled: true,
+    warmupTargetDailyVolume: 5,
+    warmupSentToday: 2,
+    lastSharedSendAt: "2026-12-16T16:30:00Z",
+    minGapSeconds: 3600,
+    now: new Date("2026-12-16T17:30:00Z"),
+  };
+  assert.equal(sharedSlotsRemainingToday(late), 2);
+  assert.equal(warmupReserveSlots(late), 2);
+  // 14 outreach + 2 warmup sent: cap 16 -> 2 outreach left -> limit 18.
+  assert.equal(
+    effectiveOutreachLimit({ ...late, sentTodayTotal: 16, outreachSentToday: 14 }),
+    18,
+  );
+  // Midday with the same counts the full remaining goal stays reserved.
+  const midday = { ...late, now: new Date("2026-12-16T07:00:00Z"), lastSharedSendAt: "2026-12-16T06:00:00Z" };
+  assert.equal(warmupReserveSlots(midday), 3);
+});
+
+test("first-touch reserve keeps follow-ups from starving new sends", () => {
+  assert.equal(step1ReserveFor(15), 5);
+  assert.equal(step1ReserveFor(6), 2);
+  assert.equal(step1ReserveFor(0), 0);
+  // Cap 15, reserve 5: follow-ups may spend 10 while step-1 work waits.
+  assert.equal(
+    followupMaySend({ followupsSentToday: 9, outreachCap: 15, step1Servable: true }),
+    true,
+  );
+  assert.equal(
+    followupMaySend({ followupsSentToday: 10, outreachCap: 15, step1Servable: true }),
+    false,
+  );
+  // No step-1 work servable: the reserve never idles capacity.
+  assert.equal(
+    followupMaySend({ followupsSentToday: 14, outreachCap: 15, step1Servable: false }),
+    true,
+  );
+});
+
+test("mailbox monitor classifies completion states", () => {
+  const base: MailboxMonitorRow = {
+    mailboxId: "m1",
+    email: "a@example.com",
+    isActive: true,
+    healthStatus: "healthy",
+    dailyLimit: 20,
+    warmupEnabled: true,
+    warmupTarget: 5,
+    todayNew: 2,
+    todayFollowup: 8,
+    todayWarmup: 3,
+    todayTotal: 13,
+    yesterdayTotal: 20,
+    avg7PerDay: 19.4,
+    daysAtLimit7d: 6,
+    backlogDue: 0,
+    backlogOldestDue: null,
+    activeCampaigns: 3,
+    reputationScore: 100,
+    bounceRate: 0,
+    lastSendAt: null,
+    lastWarmupAt: null,
+    lastError: null,
+  };
+  const noon = new Date("2026-12-16T07:00:00Z"); // 12:00 PKT
+  assert.equal(classifyMailbox(base, noon).label, "On track");
+  assert.equal(
+    classifyMailbox({ ...base, isActive: false }, noon).label,
+    "Paused",
+  );
+  assert.equal(
+    classifyMailbox({ ...base, dailyLimit: 5, todayTotal: 5 }, noon).label,
+    "Warmup-only",
+  );
+  assert.equal(
+    classifyMailbox({ ...base, activeCampaigns: 0 }, noon).label,
+    "No campaign",
+  );
+  assert.equal(
+    classifyMailbox({ ...base, todayTotal: 20 }, noon).label,
+    "At limit",
+  );
+  assert.equal(
+    classifyMailbox(
+      { ...base, todayTotal: 4, backlogDue: 40, backlogOldestDue: "2026-12-10T00:00:00Z" },
+      noon,
+    ).label,
+    "Behind",
   );
 });
 
@@ -1938,7 +2053,9 @@ const healthyBox = (id: string, lastSend: string | null = null): RotationMailbox
   email: `${id}@example.com`,
   daily_limit: 50,
   sent_today: 0,
-  sent_today_date: new Date().toISOString().slice(0, 10),
+  // The Pakistan workspace day, matching rotation's sentToday — a UTC
+  // date here made "at cap" fixtures read as fresh every PKT morning.
+  sent_today_date: workspaceDay(),
   min_gap_seconds: 10,
   max_gap_seconds: 10,
   last_send_at: lastSend,
@@ -1969,6 +2086,26 @@ test("a mailbox at its daily cap is waited for, not swapped out", () => {
   assert.equal(result.mailbox, null);
   assert.equal(result.waiting, true);
   assert.equal(result.switched, false);
+});
+
+test("a follow-up overdue 48h+ switches off a capped mailbox", () => {
+  const full = { ...healthyBox("a"), sent_today: 50 };
+  const pool = [full, healthyBox("b")];
+  const result = mailboxForContact("a", pool, {
+    ignoreRest: true,
+    followupDueAt: new Date(Date.now() - 72 * 3_600_000).toISOString(),
+  });
+  assert.equal(result.mailbox?.id, "b");
+  assert.equal(result.switched, true);
+  assert.equal(result.switchReason, "overdue_daily_cap");
+  // Merely resting (capacity left) still waits, however overdue.
+  const resting = { ...healthyBox("a"), last_send_at: new Date().toISOString() };
+  const waited = mailboxForContact("a", [resting, healthyBox("b")], {
+    now: new Date(),
+    followupDueAt: new Date(Date.now() - 72 * 3_600_000).toISOString(),
+  });
+  assert.equal(waited.mailbox, null);
+  assert.equal(waited.waiting, true);
 });
 
 test("a mailbox absent from the pool hands the step to a healthy one", () => {

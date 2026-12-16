@@ -3,6 +3,7 @@ import { NextResponse } from "next/server";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { getSession } from "@/lib/workspace";
 import { loadReportData } from "@/reports/data";
+import { classifyMailbox, loadMailboxMonitor } from "@/reports/monitor";
 import { MAX_REPORT_MAILBOX_WINDOW } from "@/mailboxes/volume";
 import {
   parseReportBucket,
@@ -62,6 +63,59 @@ export async function GET(request: Request) {
         "content-disposition": `attachment; filename="${name}"`,
       },
     });
+
+  // The mailbox monitor: today's new / follow-up / warmup split against
+  // each daily limit, with health and the completion state.
+  if (params.get("type") === "monitor") {
+    const rows = await loadMailboxMonitor(supabase, session.workspace.id);
+    const header = [
+      "mailbox",
+      "status",
+      "health",
+      "score",
+      "bounce_rate",
+      "new_today",
+      "followups_today",
+      "warmup_today",
+      "total_today",
+      "daily_limit",
+      "yesterday_total",
+      "avg7_per_day",
+      "days_at_limit_7d",
+      "backlog_due",
+      "backlog_oldest_due",
+      "state",
+      "state_detail",
+    ];
+    const lines = [header.join(",")];
+    for (const row of rows) {
+      const state = classifyMailbox(row);
+      lines.push(
+        [
+          row.email,
+          row.isActive ? "active" : "paused",
+          row.healthStatus,
+          row.reputationScore ?? "",
+          row.bounceRate ?? "",
+          row.todayNew,
+          row.todayFollowup,
+          row.todayWarmup,
+          row.todayTotal,
+          row.dailyLimit,
+          row.yesterdayTotal,
+          row.avg7PerDay,
+          row.daysAtLimit7d,
+          row.backlogDue,
+          row.backlogOldestDue ?? "",
+          state.label,
+          state.detail,
+        ]
+          .map(csvCell)
+          .join(","),
+      );
+    }
+    return csv(lines, `mailbox-monitor-${stamp}.csv`);
+  }
 
   // Per-mailbox volume, split outreach vs warmup, across every window.
   if (params.get("type") === "mailboxes") {

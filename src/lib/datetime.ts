@@ -82,3 +82,9 @@ export function startOfWorkspaceDay(value: Date = new Date()): Date {
   const date = Number(day.slice(8, 10));
   return new Date(Date.UTC(year, month - 1, date) - 5 * 3_600_000);
 }
+
+/** Hours into the Pakistan day, fractional: 13.5 means 1:30 PM PKT. */
+export function zonedHourFloat(value: Date = new Date()): number {
+  const elapsedMs = value.getTime() - startOfWorkspaceDay(value).getTime();
+  return elapsedMs / 3_600_000;
+}

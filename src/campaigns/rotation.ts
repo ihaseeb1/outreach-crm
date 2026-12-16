@@ -178,14 +178,44 @@ export function pickMailbox(
 }
 
 /**
+ * How overdue a follow-up must be before its pinned mailbox being at the
+ * daily cap stops meaning "wait until tomorrow". Two days: long enough
+ * that the pinned mailbox had a full day to take it, short enough that a
+ * backlog pinned to a few busy mailboxes drains through the idle ones
+ * instead of ageing a week while sister mailboxes send warmup only.
+ */
+export const OVERDUE_SWITCH_MS = 48 * 60 * 60 * 1000;
+
+export interface MailboxForContactOptions extends EligibilityOptions {
+  /** When this step fell due (`next_send_at`); drives the overdue switch. */
+  followupDueAt?: string | null;
+}
+
+export interface MailboxForContactResult {
+  mailbox: RotationMailbox | null;
+  waiting: boolean;
+  switched: boolean;
+  /** Why a switch happened, for the activity log. */
+  switchReason?: "unavailable" | "overdue_daily_cap";
+}
+
+/**
  * Once a contact has been emailed from a mailbox, follow-ups stay on it so the
  * thread stays coherent.
  *
- * Two different reasons that mailbox might be unusable, handled differently:
+ * Reasons that mailbox might be unusable, handled differently:
  *
- * - It is in the pool but resting or at its daily cap. Transient — wait for it,
- *   because switching sender to save a few hours is not worth breaking the
+ * - It is in the pool but resting between sends. Transient — wait for it,
+ *   because switching sender to save an hour is not worth breaking the
  *   conversation.
+ * - It is in the pool but at its daily cap. Normally also wait — tomorrow
+ *   it can send again. The exception: a follow-up already overdue by
+ *   more than `OVERDUE_SWITCH_MS`. Pinned backlogs are uneven (one
+ *   mailbox can hold 80 due follow-ups while a sister holds none), and
+ *   waiting meant the busy mailbox's queue aged for days while idle
+ *   mailboxes finished the day on warmup alone. An overdue step at the
+ *   cap hands over to a mailbox with capacity today; the caller records
+ *   the reassignment and later steps follow the new mailbox.
  * - It is absent from the pool entirely: health-paused, deactivated or removed.
  *   Not transient. Waiting for it meant the contact was never followed up at
  *   all, silently, for as long as the mailbox stayed paused. Hand the step to a
@@ -197,8 +227,8 @@ export function pickMailbox(
 export function mailboxForContact(
   assignedId: string | null,
   mailboxes: RotationMailbox[],
-  options: EligibilityOptions = {},
-): { mailbox: RotationMailbox | null; waiting: boolean; switched: boolean } {
+  options: MailboxForContactOptions = {},
+): MailboxForContactResult {
   if (assignedId) {
     const assigned = mailboxes.find((mailbox) => mailbox.id === assignedId);
 
@@ -208,11 +238,28 @@ export function mailboxForContact(
         mailbox: replacement,
         waiting: replacement === null,
         switched: replacement !== null,
+        switchReason: replacement !== null ? "unavailable" : undefined,
       };
     }
 
     if (isEligible(assigned, options)) {
       return { mailbox: assigned, waiting: false, switched: false };
+    }
+
+    const now = options.now ?? new Date();
+    const dueAt = options.followupDueAt ? Date.parse(options.followupDueAt) : NaN;
+    const overdue =
+      Number.isFinite(dueAt) && now.getTime() - dueAt > OVERDUE_SWITCH_MS;
+    if (overdue && remainingCapacity(assigned, now) <= 0) {
+      const replacement = pickMailbox(mailboxes, options);
+      if (replacement) {
+        return {
+          mailbox: replacement,
+          waiting: false,
+          switched: true,
+          switchReason: "overdue_daily_cap",
+        };
+      }
     }
     return { mailbox: null, waiting: true, switched: false };
   }
