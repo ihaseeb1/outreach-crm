@@ -1,13 +1,18 @@
 /**
  * The mailbox monitor: is every mailbox active, healthy, and completing
- * its daily limit — and if not, why not?
+ * its daily limit — and if not, why not? Each mailbox also shows the
+ * replies it received per day (today, yesterday, 7-day average and
+ * rate), because a mailbox can complete its limit and still be the
+ * one nobody answers.
  *
- * Numbers come from the `mailbox_monitor` RPC (migration 0032/0033),
+ * Numbers come from the `mailbox_monitor` RPC (migrations 0032–0034),
  * counted in the database on the Pakistan day so they agree with the
- * daily-limit counter. If the function is missing (code shipped before
- * the SQL), the fallback counts today's rows directly — today can hold
- * at most a few hundred sends, so the row cap cannot bite there; only
- * the backlog count is approximate in the fallback.
+ * daily-limit counter. A reply is an inbound message that is neither
+ * a bounce nor an auto-reply, warmup excluded — the same definition
+ * Reports uses everywhere. If the function is missing (code shipped
+ * before the SQL), the fallback counts rows directly — a day holds at
+ * most a few hundred sends and replies, so the row cap cannot bite
+ * there; only the backlog count is approximate in the fallback.
  *
  * The state classification is pure so the smoke tests pin it down: a
  * mailbox that ends the day at 5/20 because its limit equals its
@@ -16,7 +21,7 @@
  */
 import type { SupabaseClient } from "@supabase/supabase-js";
 
-import { startOfWorkspaceDay, zonedHourFloat } from "@/lib/datetime";
+import { startOfWorkspaceDay, workspaceDay, zonedHourFloat } from "@/lib/datetime";
 
 export interface MailboxMonitorRow {
   mailboxId: string;
@@ -30,6 +35,14 @@ export interface MailboxMonitorRow {
   todayFollowup: number;
   todayWarmup: number;
   todayTotal: number;
+  repliesToday: number;
+  repliesYesterday: number;
+  replies7d: number;
+  repliesAvg7PerDay: number;
+  /** Replies in the last 7 complete days ÷ outreach sent then, in
+   *  percent. Null when the mailbox sent no outreach in the window. */
+  replyRate7dPct: number | null;
+  lastReplyAt: string | null;
   yesterdayTotal: number;
   avg7PerDay: number;
   daysAtLimit7d: number;
@@ -52,6 +65,8 @@ export interface MailboxMonitorSummary {
   newToday: number;
   followupToday: number;
   warmupToday: number;
+  repliesToday: number;
+  repliesYesterday: number;
   backlogDue: number;
 }
 
@@ -86,6 +101,15 @@ function fromRpcRow(row: Record<string, unknown>): MailboxMonitorRow {
     todayFollowup: num(row.today_followup),
     todayWarmup: num(row.today_warmup),
     todayTotal: num(row.today_total),
+    repliesToday: num(row.replies_today),
+    repliesYesterday: num(row.replies_yesterday),
+    replies7d: num(row.replies_7d),
+    repliesAvg7PerDay: num(row.replies_avg7_per_day),
+    replyRate7dPct:
+      row.reply_rate_7d_pct === null || row.reply_rate_7d_pct === undefined
+        ? null
+        : num(row.reply_rate_7d_pct),
+    lastReplyAt: (row.last_reply_at as string | null) ?? null,
     yesterdayTotal: num(row.yesterday_total),
     avg7PerDay: num(row.avg7_per_day),
     daysAtLimit7d: num(row.days_at_limit_7d),
@@ -110,7 +134,12 @@ async function loadFromRows(
   supabase: SupabaseClient,
   workspaceId: string,
 ): Promise<MailboxMonitorRow[]> {
-  const [{ data: mailboxRows }, { data: healthRows }, { data: sentRows }, { data: warmupRows }, { data: campaignRows }] =
+  // Eight Pakistan days of sends and replies: today plus the 7
+  // complete days behind it, matching the RPC's windows.
+  const windowStart = new Date(
+    startOfWorkspaceDay().getTime() - 7 * 86_400_000,
+  ).toISOString();
+  const [{ data: mailboxRows }, { data: healthRows }, { data: sentRows }, { data: replyRows }, { data: warmupRows }, { data: campaignRows }] =
     await Promise.all([
       supabase
         .from("mailboxes")
@@ -127,12 +156,19 @@ async function loadFromRows(
         .limit(200),
       supabase
         .from("messages")
-        .select("mailbox_id, is_warmup, step_number, kind:meta->>kind")
+        .select("mailbox_id, sent_at, is_warmup, step_number, kind:meta->>kind")
         .eq("workspace_id", workspaceId)
         .eq("direction", "outbound")
         .eq("status", "sent")
-        .gte("sent_at", startOfWorkspaceDay().toISOString())
-        .limit(5000),
+        .gte("sent_at", windowStart)
+        .limit(20000),
+      supabase
+        .from("messages")
+        .select("mailbox_id, received_at, is_bounce, is_auto_reply, is_warmup, kind:meta->>kind")
+        .eq("workspace_id", workspaceId)
+        .eq("direction", "inbound")
+        .gte("received_at", windowStart)
+        .limit(20000),
       supabase.from("warmup_settings").select("mailbox_id, enabled, target_daily_volume"),
       supabase
         .from("campaigns")
@@ -152,42 +188,124 @@ async function loadFromRows(
   );
   const campaigns = (campaignRows ?? []) as { id: string; mailbox_ids: string[] | null }[];
 
-  const counts = new Map<string, { newSends: number; followups: number; warmup: number; total: number }>();
+  const today = workspaceDay();
+  const yesterday = workspaceDay(new Date(Date.now() - 86_400_000));
+
+  interface FallbackCounts {
+    newSends: number;
+    followups: number;
+    warmup: number;
+    total: number;
+    yesterdayTotal: number;
+    weekTotal: number;
+    weekOutreach: number;
+    perDay: Map<string, number>;
+    repliesToday: number;
+    repliesYesterday: number;
+    replies7d: number;
+    lastReplyAt: string | null;
+  }
+  const blank = (): FallbackCounts => ({
+    newSends: 0,
+    followups: 0,
+    warmup: 0,
+    total: 0,
+    yesterdayTotal: 0,
+    weekTotal: 0,
+    weekOutreach: 0,
+    perDay: new Map(),
+    repliesToday: 0,
+    repliesYesterday: 0,
+    replies7d: 0,
+    lastReplyAt: null,
+  });
+
+  const counts = new Map<string, FallbackCounts>();
+  const entryFor = (mailboxId: string): FallbackCounts => {
+    const entry = counts.get(mailboxId) ?? blank();
+    counts.set(mailboxId, entry);
+    return entry;
+  };
+
   for (const row of (sentRows ?? []) as {
     mailbox_id: string | null;
+    sent_at: string | null;
     is_warmup: boolean | null;
     step_number: number | null;
     kind: string | null;
   }[]) {
-    if (!row.mailbox_id) continue;
-    const entry = counts.get(row.mailbox_id) ?? { newSends: 0, followups: 0, warmup: 0, total: 0 };
-    entry.total += 1;
-    if (row.is_warmup === true || row.kind === "warmup") entry.warmup += 1;
-    else if (row.step_number === 1) entry.newSends += 1;
-    else if ((row.step_number ?? 0) >= 2) entry.followups += 1;
-    counts.set(row.mailbox_id, entry);
+    if (!row.mailbox_id || !row.sent_at) continue;
+    const entry = entryFor(row.mailbox_id);
+    const day = workspaceDay(row.sent_at);
+    const isWarmup = row.is_warmup === true || row.kind === "warmup";
+    if (day === today) {
+      entry.total += 1;
+      if (isWarmup) entry.warmup += 1;
+      else if (row.step_number === 1) entry.newSends += 1;
+      else if ((row.step_number ?? 0) >= 2) entry.followups += 1;
+    } else {
+      entry.weekTotal += 1;
+      if (!isWarmup) entry.weekOutreach += 1;
+      entry.perDay.set(day, (entry.perDay.get(day) ?? 0) + 1);
+      if (day === yesterday) entry.yesterdayTotal += 1;
+    }
+  }
+
+  for (const row of (replyRows ?? []) as {
+    mailbox_id: string | null;
+    received_at: string | null;
+    is_bounce: boolean | null;
+    is_auto_reply: boolean | null;
+    is_warmup: boolean | null;
+    kind: string | null;
+  }[]) {
+    if (!row.mailbox_id || !row.received_at) continue;
+    if (row.is_bounce === true || row.is_auto_reply === true) continue;
+    if (row.is_warmup === true || row.kind === "warmup") continue;
+    const entry = entryFor(row.mailbox_id);
+    const day = workspaceDay(row.received_at);
+    if (day === today) entry.repliesToday += 1;
+    else {
+      entry.replies7d += 1;
+      if (day === yesterday) entry.repliesYesterday += 1;
+    }
+    if (!entry.lastReplyAt || row.received_at > entry.lastReplyAt) {
+      entry.lastReplyAt = row.received_at;
+    }
   }
 
   return ((mailboxRows ?? []) as Record<string, unknown>[]).map((row) => {
     const id = String(row.id);
-    const entry = counts.get(id) ?? { newSends: 0, followups: 0, warmup: 0, total: 0 };
+    const entry = counts.get(id) ?? blank();
     const healthRow = health.get(id);
     const warmupRow = warmup.get(id);
+    const dailyLimit = num(row.daily_limit);
     return {
       mailboxId: id,
       email: String(row.email),
       isActive: row.is_active === true,
       healthStatus: String(row.health_status ?? "healthy"),
-      dailyLimit: num(row.daily_limit),
+      dailyLimit,
       warmupEnabled: warmupRow?.enabled ?? false,
       warmupTarget: warmupRow?.target_daily_volume ?? 0,
       todayNew: entry.newSends,
       todayFollowup: entry.followups,
       todayWarmup: entry.warmup,
       todayTotal: entry.total,
-      yesterdayTotal: 0,
-      avg7PerDay: 0,
-      daysAtLimit7d: 0,
+      repliesToday: entry.repliesToday,
+      repliesYesterday: entry.repliesYesterday,
+      replies7d: entry.replies7d,
+      repliesAvg7PerDay: Math.round((entry.replies7d / 7) * 10) / 10,
+      replyRate7dPct:
+        entry.weekOutreach > 0
+          ? Math.round((entry.replies7d * 1000) / entry.weekOutreach) / 10
+          : null,
+      lastReplyAt: entry.lastReplyAt,
+      yesterdayTotal: entry.yesterdayTotal,
+      avg7PerDay: Math.round((entry.weekTotal / 7) * 10) / 10,
+      daysAtLimit7d: [...entry.perDay.values()].filter(
+        (dayTotal) => dailyLimit > 0 && dayTotal >= dailyLimit,
+      ).length,
       backlogDue: 0,
       backlogOldestDue: null,
       activeCampaigns: campaigns.filter(
@@ -216,6 +334,8 @@ export function summariseMonitor(rows: MailboxMonitorRow[]): MailboxMonitorSumma
     newToday: rows.reduce((sum, row) => sum + row.todayNew, 0),
     followupToday: rows.reduce((sum, row) => sum + row.todayFollowup, 0),
     warmupToday: rows.reduce((sum, row) => sum + row.todayWarmup, 0),
+    repliesToday: rows.reduce((sum, row) => sum + row.repliesToday, 0),
+    repliesYesterday: rows.reduce((sum, row) => sum + row.repliesYesterday, 0),
     backlogDue: rows.reduce((sum, row) => sum + row.backlogDue, 0),
   };
 }

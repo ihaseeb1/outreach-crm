@@ -65,7 +65,8 @@ export async function GET(request: Request) {
     });
 
   // The mailbox monitor: today's new / follow-up / warmup split against
-  // each daily limit, with health and the completion state.
+  // each daily limit, replies received per mailbox per day, with health
+  // and the completion state.
   if (params.get("type") === "monitor") {
     const rows = await loadMailboxMonitor(supabase, session.workspace.id);
     const header = [
@@ -78,6 +79,12 @@ export async function GET(request: Request) {
       "followups_today",
       "warmup_today",
       "total_today",
+      "replies_today",
+      "replies_yesterday",
+      "replies_7d",
+      "replies_avg7_per_day",
+      "reply_rate_7d_pct",
+      "last_reply_at",
       "daily_limit",
       "yesterday_total",
       "avg7_per_day",
@@ -101,6 +108,12 @@ export async function GET(request: Request) {
           row.todayFollowup,
           row.todayWarmup,
           row.todayTotal,
+          row.repliesToday,
+          row.repliesYesterday,
+          row.replies7d,
+          row.repliesAvg7PerDay,
+          row.replyRate7dPct ?? "",
+          row.lastReplyAt ?? "",
           row.dailyLimit,
           row.yesterdayTotal,
           row.avg7PerDay,

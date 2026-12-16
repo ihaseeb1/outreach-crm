@@ -31,8 +31,10 @@ const BAR_COLORS: Record<MonitorTone, string> = {
  * The mailbox monitor (owner request 2026-12-16): every mailbox's
  * active/healthy state and today's sends split into new, follow-up and
  * warmup against its daily limit, with the reason when a mailbox is
- * not completing its limit. Server-rendered from the mailbox_monitor
- * RPC; "today" is the Pakistan day the limit counter uses.
+ * not completing its limit — plus the replies each mailbox received
+ * per day (today, yesterday, 7-day average and rate). Server-rendered
+ * from the mailbox_monitor RPC; "today" is the Pakistan day the limit
+ * counter uses.
  */
 export function MailboxMonitor({ rows }: { rows: MailboxMonitorRow[] }) {
   const summary = summariseMonitor(rows);
@@ -45,7 +47,7 @@ export function MailboxMonitor({ rows }: { rows: MailboxMonitorRow[] }) {
           <h2 className="text-sm font-semibold">Mailbox monitor — today</h2>
           <p className="hint mt-0.5">
             Active &amp; healthy mailboxes, warmup and outreach sends against
-            each daily limit · Pakistan day
+            each daily limit, and replies received per mailbox · Pakistan day
           </p>
         </div>
         <a
@@ -56,7 +58,7 @@ export function MailboxMonitor({ rows }: { rows: MailboxMonitorRow[] }) {
         </a>
       </div>
 
-      <div className="grid grid-cols-2 gap-4 border-b border-[var(--color-line)] px-5 py-4 sm:grid-cols-4">
+      <div className="grid grid-cols-2 gap-4 border-b border-[var(--color-line)] px-5 py-4 sm:grid-cols-5">
         <SummaryStat
           label="Active mailboxes"
           value={`${summary.active} / ${summary.total}`}
@@ -71,6 +73,11 @@ export function MailboxMonitor({ rows }: { rows: MailboxMonitorRow[] }) {
           label="New · Follow-ups · Warmup"
           value={`${summary.newToday} · ${summary.followupToday} · ${summary.warmupToday}`}
           note="today's split across all mailboxes"
+        />
+        <SummaryStat
+          label="Replies today"
+          value={summary.repliesToday.toLocaleString()}
+          note={`received today · ${summary.repliesYesterday} yesterday`}
         />
         <SummaryStat
           label="Follow-ups due"
@@ -95,6 +102,7 @@ export function MailboxMonitor({ rows }: { rows: MailboxMonitorRow[] }) {
                   <th>New</th>
                   <th>Follow-ups</th>
                   <th>Warmup</th>
+                  <th>Replies</th>
                   <th>Today / limit</th>
                   <th>State</th>
                 </tr>
@@ -145,6 +153,23 @@ export function MailboxMonitor({ rows }: { rows: MailboxMonitorRow[] }) {
                       <td>{row.todayFollowup.toLocaleString()}</td>
                       <td>{row.todayWarmup.toLocaleString()}</td>
                       <td>
+                        <span className="tabular-nums font-medium">
+                          {row.repliesToday.toLocaleString()}
+                        </span>
+                        <span className="hint block">
+                          yesterday {row.repliesYesterday} · 7-day avg{" "}
+                          {row.repliesAvg7PerDay.toFixed(1)}/day
+                          {row.replyRate7dPct === null
+                            ? ""
+                            : ` · ${row.replyRate7dPct.toFixed(1)}% reply rate (7d)`}
+                        </span>
+                        {row.lastReplyAt && (
+                          <span className="hint block">
+                            last reply {fmtDateTime(row.lastReplyAt)}
+                          </span>
+                        )}
+                      </td>
+                      <td>
                         <span className="tabular-nums">
                           {row.todayTotal} / {row.dailyLimit}
                         </span>
@@ -193,7 +218,11 @@ export function MailboxMonitor({ rows }: { rows: MailboxMonitorRow[] }) {
             (step-1) emails so follow-ups cannot starve first touches, and
             warmup slots it cannot reach before midnight convert to outreach
             so the limit completes. “Behind” compares sends so far with the
-            share of the 1 AM–midnight window already elapsed.
+            share of the 1 AM–midnight window already elapsed. Replies count
+            real inbound replies received that Pakistan day on each mailbox —
+            bounces, auto-replies and warmup mail never count — and the 7-day
+            reply rate divides replies received in the last 7 complete days
+            by outreach sent in the same window.
           </p>
         </>
       )}

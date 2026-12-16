@@ -68,6 +68,7 @@ import {
 } from "../src/campaigns/priority";
 import {
   classifyMailbox,
+  summariseMonitor,
   type MailboxMonitorRow,
 } from "../src/reports/monitor";
 import { blockerReason, type BlockerInput } from "../src/campaigns/blockers";
@@ -924,6 +925,12 @@ test("mailbox monitor classifies completion states", () => {
     todayFollowup: 8,
     todayWarmup: 3,
     todayTotal: 13,
+    repliesToday: 1,
+    repliesYesterday: 2,
+    replies7d: 9,
+    repliesAvg7PerDay: 1.3,
+    replyRate7dPct: 8.6,
+    lastReplyAt: "2026-12-16T05:30:00Z",
     yesterdayTotal: 20,
     avg7PerDay: 19.4,
     daysAtLimit7d: 6,
@@ -961,6 +968,13 @@ test("mailbox monitor classifies completion states", () => {
     ).label,
     "Behind",
   );
+  // Replies received per mailbox roll up into the monitor summary.
+  const summary = summariseMonitor([
+    base,
+    { ...base, mailboxId: "m2", email: "b@example.com", repliesToday: 3, repliesYesterday: 0 },
+  ]);
+  assert.equal(summary.repliesToday, 4);
+  assert.equal(summary.repliesYesterday, 2);
 });
 
 test("rotation spreads load across every connected mailbox", () => {
