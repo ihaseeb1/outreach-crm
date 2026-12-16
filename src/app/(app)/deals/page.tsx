@@ -7,6 +7,7 @@ import { requireSession } from "@/lib/workspace";
 import { dealPlacementReady } from "@/deals/verify";
 import { nicheColumns } from "@/deals/export";
 import {
+  DEALS_MAX_LIMIT,
   contactEmailMap,
   dealMailboxMap,
   filterByMailbox,
@@ -15,6 +16,14 @@ import {
 } from "@/deals/query";
 
 export const dynamic = "force-dynamic";
+
+/**
+ * Deals are loaded up to the 80,000 cap (see `loadDeals`), but rendered a
+ * page at a time: 80,000 table rows in one document would freeze the browser
+ * long before it informed anyone. Every matching deal stays reachable —
+ * the header carries the true total and the pager walks all of it.
+ */
+const PAGE_SIZE = 100;
 
 const STATUS_STYLES: Record<string, string> = {
   negotiating: "bg-gray-100 text-gray-700",
@@ -48,8 +57,22 @@ export default async function DealsPage({
   const mailboxByDeal = await dealMailboxMap(supabase, loaded);
   const deals = filterByMailbox(loaded, mailboxByDeal, filters.mailboxId);
 
+  const totalPages = Math.max(1, Math.ceil(deals.length / PAGE_SIZE));
+  const page = Math.min(
+    totalPages,
+    Math.max(1, Number.parseInt(String(params.page ?? "1"), 10) || 1),
+  );
+  const pageDeals = deals.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
+  const pageHref = (targetPage: number) => {
+    const next = new URLSearchParams(search);
+    next.set("page", String(targetPage));
+    return `/deals?${next.toString()}`;
+  };
+
   const [emails, { data: mailboxRows }] = await Promise.all([
-    contactEmailMap(supabase, deals),
+    // Only the visible page needs contact emails; the mailbox resolution
+    // above already ran over every matching deal because it is a filter.
+    contactEmailMap(supabase, pageDeals),
     supabase
       .from("mailboxes")
       .select("id, email")
@@ -80,8 +103,13 @@ export default async function DealsPage({
       <div>
         <h1 className="text-2xl font-semibold">Deals</h1>
         <p className="hint mt-1">
-          Publisher rate cards — {deals.length} matching, {liveValue.toLocaleString()}{" "}
-          committed across ordered and live placements.
+          Publisher rate cards — {deals.length.toLocaleString()} matching
+          {deals.length > 0 &&
+            `, showing ${((page - 1) * PAGE_SIZE + 1).toLocaleString()}–${Math.min(page * PAGE_SIZE, deals.length).toLocaleString()}`}
+          , {liveValue.toLocaleString()} committed across ordered and live
+          placements.
+          {loaded.length >= DEALS_MAX_LIMIT &&
+            ` Capped at the ${DEALS_MAX_LIMIT.toLocaleString()} most recently updated — narrow the filters to reach older deals.`}
         </p>
       </div>
 
@@ -214,7 +242,7 @@ export default async function DealsPage({
                 </tr>
               </thead>
               <tbody>
-                {deals.map((deal) => {
+                {pageDeals.map((deal) => {
                   const priceByNiche = new Map(
                     (deal.deal_prices ?? []).map((price) => [
                       price.niche.trim(),
@@ -265,6 +293,26 @@ export default async function DealsPage({
           </div>
         )}
       </section>
+
+      {totalPages > 1 && (
+        <div className="flex items-center justify-between">
+          <span className="hint">
+            Page {page} of {totalPages.toLocaleString()}
+          </span>
+          <div className="flex gap-2">
+            {page > 1 && (
+              <Link className="btn-secondary" href={pageHref(page - 1)} prefetch={false}>
+                Previous
+              </Link>
+            )}
+            {page < totalPages && (
+              <Link className="btn-secondary" href={pageHref(page + 1)} prefetch={false}>
+                Next
+              </Link>
+            )}
+          </div>
+        </div>
+      )}
 
       <section className="card card-pad space-y-2">
         <h2 className="text-sm font-semibold">Pull these into your portal</h2>

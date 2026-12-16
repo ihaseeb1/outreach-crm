@@ -21,7 +21,15 @@ export const dynamic = "force-dynamic";
 
 /** Enough of a long quote to read; a whole newsletter thread is not the point. */
 const MAX_BODY = 20_000;
-const MAX_MESSAGES = 30;
+/**
+ * No 30-message ceiling any more (owner decision 2026-12-16): the newest
+ * messages are paged in 1,000-row pages up to the caller's `limit` — 500 by
+ * default so the deal-form peek stays light, at most 2,000,000 — and the
+ * response carries the true total so nothing is silently truncated.
+ */
+const DEFAULT_LIMIT = 500;
+const MAX_MESSAGES = 2_000_000;
+const PAGE_SIZE = 1_000;
 
 /** Not exported: a route module may only export handlers and route config. */
 interface ThreadMessage {
@@ -101,34 +109,66 @@ export async function GET(request: Request) {
   // have missed anyway.
   if (domain) {
     const bare = domain.replace(/^www\./, "");
-    const { data } = await supabase
-      .from("contacts")
-      .select("id")
-      .eq("workspace_id", session.workspace.id)
-      .or(`domain.ilike.%${bare}%,email.ilike.%@${bare}`)
-      .limit(50);
-    for (const row of (data ?? []) as { id: string }[]) contactIds.add(row.id);
+    // Paged rather than `.limit(50)`: a domain with more contacts than the
+    // old cap silently lost the rest of its threads.
+    for (let from = 0; ; from += PAGE_SIZE) {
+      const { data, error } = await supabase
+        .from("contacts")
+        .select("id")
+        .eq("workspace_id", session.workspace.id)
+        .or(`domain.ilike.%${bare}%,email.ilike.%@${bare}`)
+        .order("id", { ascending: true })
+        .range(from, from + PAGE_SIZE - 1);
+      if (error) break;
+      const rows = (data ?? []) as { id: string }[];
+      for (const row of rows) contactIds.add(row.id);
+      if (rows.length < PAGE_SIZE) break;
+    }
   }
 
   if (contactIds.size === 0) {
-    return NextResponse.json({ messages: [], reason: "no_contact" });
+    return NextResponse.json({ messages: [], total: 0, has_more: false, reason: "no_contact" });
   }
 
-  const { data, error } = await supabase
+  const requestedLimit = Number.parseInt(params.get("limit") ?? "", 10);
+  const limit = Number.isFinite(requestedLimit)
+    ? Math.min(Math.max(requestedLimit, 1), MAX_MESSAGES)
+    : DEFAULT_LIMIT;
+  const requestedOffset = Number.parseInt(params.get("offset") ?? "", 10);
+  const offset = Number.isFinite(requestedOffset)
+    ? Math.min(Math.max(requestedOffset, 0), MAX_MESSAGES)
+    : 0;
+
+  const { count: total } = await supabase
     .from("messages")
-    .select(
-      "id, direction, subject, body, from_email, to_email, created_at, sent_at, received_at, status, is_bounce, is_auto_reply, step_number, mailboxes(email)",
-    )
+    .select("id", { count: "exact", head: true })
     .eq("workspace_id", session.workspace.id)
-    .in("contact_id", [...contactIds])
-    .order("created_at", { ascending: false })
-    .limit(MAX_MESSAGES);
+    .in("contact_id", [...contactIds]);
 
-  if (error) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  const collected: MessageRow[] = [];
+  for (let from = offset; collected.length < limit; from += PAGE_SIZE) {
+    const pageSize = Math.min(PAGE_SIZE, limit - collected.length);
+    const { data, error } = await supabase
+      .from("messages")
+      .select(
+        "id, direction, subject, body, from_email, to_email, created_at, sent_at, received_at, status, is_bounce, is_auto_reply, step_number, mailboxes(email)",
+      )
+      .eq("workspace_id", session.workspace.id)
+      .in("contact_id", [...contactIds])
+      .order("created_at", { ascending: false })
+      .order("id", { ascending: false })
+      .range(from, from + pageSize - 1);
+
+    if (error) {
+      return NextResponse.json({ error: error.message }, { status: 500 });
+    }
+
+    const rows = (data ?? []) as unknown as MessageRow[];
+    collected.push(...rows);
+    if (rows.length < pageSize) break;
   }
 
-  const messages: ThreadMessage[] = ((data ?? []) as unknown as MessageRow[]).map(
+  const messages: ThreadMessage[] = collected.map(
     (row) => {
       const body = row.body ?? "";
       return {
@@ -152,5 +192,9 @@ export async function GET(request: Request) {
     },
   );
 
-  return NextResponse.json({ messages });
+  return NextResponse.json({
+    messages,
+    total: total ?? messages.length,
+    has_more: offset + messages.length < (total ?? messages.length),
+  });
 }

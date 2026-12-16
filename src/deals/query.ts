@@ -35,27 +35,115 @@ export interface DealFilters {
  */
 const SELECT = "*, deal_prices(*), conversations(mailbox_id)";
 
+/**
+ * The most deals one load will ever return (owner decision 2026-12-16).
+ *
+ * This used to default to 1,000, so the deals page, the exports and the API
+ * all silently stopped at the 1,000 most recently updated deals while the
+ * database kept accepting new ones — 229 deals were already invisible. The
+ * cap is now 80,000, reached by paging: PostgREST answers at most 1,000 rows
+ * per request whatever `.limit()` asks for, so a single big limit would still
+ * come back clipped. Pages of 1,000 are walked until the cap, a short page,
+ * or enough price-filter matches say stop.
+ */
+export const DEALS_MAX_LIMIT = 80_000;
+
+const PAGE_SIZE = 1_000;
+
+/** How many deals a load may return: the caller's limit, clamped to the cap. */
+export function resolveDealLimit(limit?: number): number {
+  if (limit === undefined || !Number.isFinite(limit)) return DEALS_MAX_LIMIT;
+  return Math.min(Math.max(Math.floor(limit), 0), DEALS_MAX_LIMIT);
+}
+
 export async function loadDeals(
   supabase: SupabaseClient,
   workspaceId: string,
   filters: DealFilters = {},
 ): Promise<DealWithPrices[]> {
-  let query = supabase
-    .from("deals")
-    .select(SELECT)
-    .eq("workspace_id", workspaceId)
-    .order("updated_at", { ascending: false })
-    .limit(Math.min(filters.limit ?? 1000, 5000));
+  const cap = resolveDealLimit(filters.limit);
+  if (cap === 0) return [];
 
-  if (filters.status) query = query.eq("status", filters.status);
-  if (filters.domain) query = query.ilike("domain", `%${filters.domain}%`);
-  if (filters.maxTat !== undefined) query = query.lte("tat_days", filters.maxTat);
-  if (filters.minDr !== undefined) query = query.gte("dr", filters.minDr);
+  const hasPriceFilters =
+    Boolean(filters.niche) ||
+    filters.minPrice !== undefined ||
+    filters.maxPrice !== undefined;
 
-  const { data } = await query;
-  const deals = (data ?? []) as unknown as DealWithPrices[];
+  const collected: DealWithPrices[] = [];
+  let matched = 0;
 
-  return deals.filter((deal) => matchesPriceFilters(deal, filters));
+  for (let from = 0; from < DEALS_MAX_LIMIT; from += PAGE_SIZE) {
+    let query = supabase
+      .from("deals")
+      .select(SELECT)
+      .eq("workspace_id", workspaceId)
+      // `id` breaks ties so offset paging cannot skip or repeat a row whose
+      // updated_at matches its neighbour's.
+      .order("updated_at", { ascending: false })
+      .order("id", { ascending: false })
+      .range(from, from + PAGE_SIZE - 1);
+
+    if (filters.status) query = query.eq("status", filters.status);
+    if (filters.domain) query = query.ilike("domain", `%${filters.domain}%`);
+    if (filters.maxTat !== undefined) query = query.lte("tat_days", filters.maxTat);
+    if (filters.minDr !== undefined) query = query.gte("dr", filters.minDr);
+
+    const { data, error } = await query;
+    if (error) break;
+
+    const rows = (data ?? []) as unknown as DealWithPrices[];
+    collected.push(...rows);
+    if (hasPriceFilters) {
+      matched += rows.filter((deal) => matchesPriceFilters(deal, filters)).length;
+      if (matched >= cap) break;
+    } else if (collected.length >= cap) {
+      break;
+    }
+    if (rows.length < PAGE_SIZE) break;
+  }
+
+  // Price filters run after the database filters and after paging, so a
+  // niche search finds matches anywhere in the 80,000 instead of only inside
+  // the first page the old 1,000-row limit happened to return.
+  return collected
+    .filter((deal) => matchesPriceFilters(deal, filters))
+    .slice(0, cap);
+}
+
+export interface DealSummaryRow {
+  id: string;
+  status: string;
+  currency: string;
+  deal_prices: { niche: string; price: number }[] | null;
+}
+
+/**
+ * The light deal rows the reports page totals up, paged to the same 80,000
+ * cap. A bare `.limit(5000)` here was clipped to 1,000 by PostgREST anyway,
+ * so report values quietly stopped counting deals past the first thousand.
+ */
+export async function loadDealSummaries(
+  supabase: SupabaseClient,
+  workspaceId: string,
+): Promise<DealSummaryRow[]> {
+  const collected: DealSummaryRow[] = [];
+
+  for (let from = 0; from < DEALS_MAX_LIMIT; from += PAGE_SIZE) {
+    const { data, error } = await supabase
+      .from("deals")
+      .select("id, status, currency, deal_prices(niche, price)")
+      .eq("workspace_id", workspaceId)
+      .order("updated_at", { ascending: false })
+      .order("id", { ascending: false })
+      .range(from, from + PAGE_SIZE - 1);
+    if (error) break;
+
+    const rows = (data ?? []) as unknown as DealSummaryRow[];
+    collected.push(...rows);
+    if (rows.length < PAGE_SIZE) break;
+  }
+
+  return collected;
 }
 
 export function matchesPriceFilters(
@@ -147,22 +235,42 @@ export async function dealMailboxMap(
   }
 
   if (unresolved.length > 0) {
-    const { data } = await supabase
-      .from("messages")
-      .select("contact_id, mailbox_id, created_at")
-      .in("contact_id", [...new Set(unresolved)])
-      .not("mailbox_id", "is", null)
-      .order("created_at", { ascending: false })
-      .limit(5000);
-
     const byContact = new Map<string, string>();
-    for (const row of (data ?? []) as {
-      contact_id: string | null;
-      mailbox_id: string | null;
-    }[]) {
-      // Ordered newest first, so the first one seen for a contact wins.
-      if (row.contact_id && row.mailbox_id && !byContact.has(row.contact_id)) {
-        byContact.set(row.contact_id, row.mailbox_id);
+
+    // Chunked and paged: one `.in()` over every unresolved contact with a
+    // 5,000-row limit stopped resolving mailboxes once deals passed ~1,000,
+    // and a single IN list of tens of thousands of ids would not survive the
+    // request URL anyway. Each chunk pages newest-first and stops as soon as
+    // every contact in it has an answer.
+    const unique = [...new Set(unresolved)];
+    const IN_CHUNK = 200;
+    for (let start = 0; start < unique.length; start += IN_CHUNK) {
+      const chunk = unique.slice(start, start + IN_CHUNK);
+      const remaining = new Set(chunk);
+
+      for (let from = 0; remaining.size > 0; from += PAGE_SIZE) {
+        const { data, error } = await supabase
+          .from("messages")
+          .select("id, contact_id, mailbox_id, created_at")
+          .in("contact_id", chunk)
+          .not("mailbox_id", "is", null)
+          .order("created_at", { ascending: false })
+          .order("id", { ascending: false })
+          .range(from, from + PAGE_SIZE - 1);
+        if (error) break;
+
+        const rows = (data ?? []) as {
+          contact_id: string | null;
+          mailbox_id: string | null;
+        }[];
+        for (const row of rows) {
+          // Ordered newest first, so the first one seen for a contact wins.
+          if (row.contact_id && row.mailbox_id && remaining.has(row.contact_id)) {
+            byContact.set(row.contact_id, row.mailbox_id);
+            remaining.delete(row.contact_id);
+          }
+        }
+        if (rows.length < PAGE_SIZE) break;
       }
     }
 
@@ -205,11 +313,20 @@ export async function contactEmailMap(
   ];
   if (ids.length === 0) return new Map();
 
-  const { data } = await supabase.from("contacts").select("id, email").in("id", ids);
-  return new Map(
-    ((data ?? []) as { id: string; email: string }[]).map((row) => [
-      row.id,
-      row.email,
-    ]),
-  );
+  // Chunked: a single `.in()` over every deal's contact is clipped at 1,000
+  // rows by PostgREST (and eventually by URL length), which blanked the
+  // contact column for deals past the first thousand.
+  const emails = new Map<string, string>();
+  const IN_CHUNK = 500;
+  for (let start = 0; start < ids.length; start += IN_CHUNK) {
+    const { data, error } = await supabase
+      .from("contacts")
+      .select("id, email")
+      .in("id", ids.slice(start, start + IN_CHUNK));
+    if (error) break;
+    for (const row of (data ?? []) as { id: string; email: string }[]) {
+      emails.set(row.id, row.email);
+    }
+  }
+  return emails;
 }

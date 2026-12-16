@@ -150,10 +150,17 @@ import {
   toApiShape,
 } from "../src/deals/export";
 import {
+  DEALS_MAX_LIMIT,
   filterByMailbox,
   matchesPriceFilters,
   parseDealFilters,
+  resolveDealLimit,
 } from "../src/deals/query";
+import {
+  INBOX_MAX_THREADS,
+  parseInboxFilter,
+  resolveInboxPage,
+} from "../src/mail/inbox-threads";
 import { rate, scoreMailbox, type HealthSignals } from "../src/health/score";
 import {
   buildDailySeries,
@@ -1484,6 +1491,44 @@ test("deals filter down to the mailbox they were closed on", () => {
     ["c.com"],
   );
   assert.equal(filterByMailbox([first, second, third], map, undefined).length, 3);
+});
+
+test("the deal cap is 80,000, not the old silent 1,000", () => {
+  assert.equal(DEALS_MAX_LIMIT, 80_000);
+  assert.equal(resolveDealLimit(undefined), 80_000);
+  assert.equal(resolveDealLimit(250), 250);
+  assert.equal(resolveDealLimit(999_999), 80_000);
+  assert.equal(resolveDealLimit(0), 0);
+  assert.equal(resolveDealLimit(Number.NaN), 80_000);
+});
+
+console.log("\ninbox paging");
+
+test("inbox pages clamp into the pages that exist, up to 2,000,000 threads", () => {
+  assert.equal(INBOX_MAX_THREADS, 2_000_000);
+  assert.deepEqual(resolveInboxPage("1", 1206), {
+    page: 1,
+    totalPages: 25,
+    offset: 0,
+  });
+  assert.deepEqual(resolveInboxPage("25", 1206), {
+    page: 25,
+    totalPages: 25,
+    offset: 1200,
+  });
+  // Past the end lands on the last page instead of an empty list.
+  assert.equal(resolveInboxPage("999", 1206).page, 25);
+  assert.equal(resolveInboxPage("junk", 1206).page, 1);
+  assert.equal(resolveInboxPage(undefined, 0).totalPages, 1);
+  assert.equal(resolveInboxPage("40000", 2_000_000).offset, 1_999_950);
+});
+
+test("inbox filters parse to the three known views", () => {
+  assert.equal(parseInboxFilter("unread"), "unread");
+  assert.equal(parseInboxFilter("all"), "all");
+  assert.equal(parseInboxFilter("open"), "open");
+  assert.equal(parseInboxFilter("anything-else"), "open");
+  assert.equal(parseInboxFilter(undefined), "open");
 });
 
 console.log("\nreporting");

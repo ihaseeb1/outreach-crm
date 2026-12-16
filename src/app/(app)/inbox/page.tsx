@@ -5,24 +5,20 @@ import {
   type ThreadMessage,
 } from "@/components/conversation-panel";
 import { RunJobButton } from "@/components/run-job-button";
+import {
+  INBOX_PAGE_SIZE,
+  loadInboxThreads,
+  loadThreadMessages,
+  parseInboxFilter,
+  type InboxThread,
+} from "@/mail/inbox-threads";
 import { readReplyTemplates } from "@/mail/reply-templates";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { requireSession } from "@/lib/workspace";
 
 export const dynamic = "force-dynamic";
 
-interface ConversationRow {
-  id: string;
-  contact_id: string;
-  mailbox_id: string | null;
-  subject: string | null;
-  last_message_at: string;
-  last_direction: "inbound" | "outbound" | null;
-  is_read: boolean;
-  status: string;
-  contacts: { email: string; domain: string | null; first_name: string | null } | null;
-  mailboxes: { email: string } | null;
-}
+type ConversationRow = InboxThread;
 
 export default async function InboxPage({
   searchParams,
@@ -32,7 +28,10 @@ export default async function InboxPage({
   const session = await requireSession();
   const params = await searchParams;
   const selectedId = typeof params.c === "string" ? params.c : null;
-  const filter = typeof params.filter === "string" ? params.filter : "open";
+  const filter = parseInboxFilter(
+    typeof params.filter === "string" ? params.filter : undefined,
+  );
+  const rawPage = typeof params.page === "string" ? params.page : undefined;
 
   const supabase = await createSupabaseServerClient();
 
@@ -44,56 +43,26 @@ export default async function InboxPage({
   // with nothing in them. Filtering on last_direction would not do either: our
   // own reply would make a real thread disappear again. So the set of threads
   // with at least one received message is resolved first, and the list is drawn
-  // from that.
-  const { data: repliedRows } = await supabase
-    .from("messages")
-    .select("conversation_id")
-    .eq("workspace_id", session.workspace.id)
-    .eq("direction", "inbound")
-    .not("conversation_id", "is", null)
-    .order("received_at", { ascending: false, nullsFirst: false })
-    .limit(5_000);
-
-  const repliedIds = [
-    ...new Set(
-      ((repliedRows ?? []) as { conversation_id: string | null }[])
-        .map((row) => row.conversation_id)
-        .filter((id): id is string => Boolean(id)),
-    ),
-  ].slice(0, 500);
+  // from that — in the database now (migration 0029), paged, with exact counts
+  // over every replied thread instead of the old 500-thread slice.
+  const {
+    threads: conversations,
+    total,
+    counts,
+    page,
+    totalPages,
+  } = await loadInboxThreads(supabase, session.workspace.id, filter, rawPage);
 
   const conversationColumns =
     "id, contact_id, mailbox_id, subject, last_message_at, last_direction, is_read, status, contacts(email, domain, first_name), mailboxes(email)";
 
-  let conversations: ConversationRow[] = [];
-
-  if (repliedIds.length > 0) {
-    let listQuery = supabase
-      .from("conversations")
-      .select(conversationColumns)
-      .eq("workspace_id", session.workspace.id)
-      .in("id", repliedIds)
-      .order("last_message_at", { ascending: false })
-      .limit(500);
-
-    if (filter === "unread") listQuery = listQuery.eq("is_read", false);
-    else if (filter === "open") listQuery = listQuery.eq("status", "open");
-
-    const { data: listData } = await listQuery;
-    conversations = (listData ?? []) as unknown as ConversationRow[];
-  }
-
-  // Counted across every replied thread, not just the ones this filter shows —
-  // an unread badge that empties when you switch tabs is worse than none.
-  const { count: unreadTotal } =
-    repliedIds.length > 0
-      ? await supabase
-          .from("conversations")
-          .select("id", { count: "exact", head: true })
-          .eq("workspace_id", session.workspace.id)
-          .in("id", repliedIds)
-          .eq("is_read", false)
-      : { count: 0 };
+  const pageHref = (targetPage: number) => {
+    const next = new URLSearchParams();
+    next.set("filter", filter);
+    next.set("page", String(targetPage));
+    if (selectedId) next.set("c", selectedId);
+    return `/inbox?${next.toString()}`;
+  };
 
   const selected =
     conversations.find((row) => row.id === selectedId) ??
@@ -124,13 +93,9 @@ export default async function InboxPage({
   const mailboxes = (mailboxRows ?? []) as { id: string; email: string }[];
 
   if (selected) {
-    const [{ data: messageRows }, { count: dealCount }] = await Promise.all([
-      supabase
-        .from("messages")
-        .select("id, direction, subject, body, from_email, to_email, created_at")
-        .eq("conversation_id", selected.id)
-        .order("created_at", { ascending: true })
-        .limit(50),
+    const [messageRows, { count: dealCount }] = await Promise.all([
+      // Paged, not capped at 50: a long negotiation keeps its whole tail.
+      loadThreadMessages(supabase, selected.id),
       supabase
         .from("deals")
         .select("id", { count: "exact", head: true })
@@ -138,7 +103,7 @@ export default async function InboxPage({
         .eq("contact_id", selected.contact_id),
     ]);
 
-    messages = (messageRows ?? []) as ThreadMessage[];
+    messages = messageRows as ThreadMessage[];
     hasDeal = (dealCount ?? 0) > 0;
 
     // Opening a thread marks it read.
@@ -150,7 +115,9 @@ export default async function InboxPage({
     }
   }
 
-  const unreadCount = unreadTotal ?? 0;
+  // Counted across every replied thread, not just the ones this filter shows —
+  // an unread badge that empties when you switch tabs is worse than none.
+  const unreadCount = counts.unread;
 
   return (
     <div className="space-y-6">
@@ -159,7 +126,11 @@ export default async function InboxPage({
           <h1 className="text-2xl font-semibold">Inbox</h1>
           <p className="hint mt-1">
             Only threads someone has replied to. Emails you have merely sent stay
-            out of here, as do warmup mail, bounces and autoresponders.
+            out of here, as do warmup mail, bounces and autoresponders.{" "}
+            {total.toLocaleString()} thread{total === 1 ? "" : "s"} in this view
+            {total > 0 &&
+              ` — showing ${((page - 1) * INBOX_PAGE_SIZE + 1).toLocaleString()}–${Math.min(page * INBOX_PAGE_SIZE, total).toLocaleString()}`}
+            .
           </p>
         </div>
         <div className="flex flex-col items-end gap-1">
@@ -183,9 +154,9 @@ export default async function InboxPage({
 
       <div className="flex flex-wrap gap-2">
         {[
-          { key: "open", label: "Open" },
-          { key: "unread", label: `Unread${unreadCount ? ` (${unreadCount})` : ""}` },
-          { key: "all", label: "All" },
+          { key: "open", label: `Open (${counts.open.toLocaleString()})` },
+          { key: "unread", label: `Unread${unreadCount ? ` (${unreadCount.toLocaleString()})` : ""}` },
+          { key: "all", label: `All (${counts.replied.toLocaleString()})` },
         ].map((tab) => (
           <Link
             key={tab.key}
@@ -214,7 +185,7 @@ export default async function InboxPage({
               {conversations.map((row) => (
                 <li key={row.id}>
                   <Link
-                    href={`/inbox?filter=${filter}&c=${row.id}`}
+                    href={`/inbox?filter=${filter}&page=${page}&c=${row.id}`}
                     className={`block border-b border-[var(--color-line)] px-4 py-3 hover:bg-[var(--color-canvas)] ${
                       selected?.id === row.id ? "bg-blue-50/60" : ""
                     }`}
@@ -245,6 +216,25 @@ export default async function InboxPage({
                 </li>
               ))}
             </ul>
+          )}
+          {totalPages > 1 && (
+            <div className="flex items-center justify-between border-t border-[var(--color-line)] px-4 py-3">
+              <span className="hint">
+                Page {page} of {totalPages.toLocaleString()}
+              </span>
+              <div className="flex gap-2">
+                {page > 1 && (
+                  <Link className="btn-secondary" href={pageHref(page - 1)} prefetch={false}>
+                    Previous
+                  </Link>
+                )}
+                {page < totalPages && (
+                  <Link className="btn-secondary" href={pageHref(page + 1)} prefetch={false}>
+                    Next
+                  </Link>
+                )}
+              </div>
+            </div>
           )}
         </aside>
 

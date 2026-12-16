@@ -11,6 +11,7 @@ import {
 } from "@/components/volume-chart";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { requireSession } from "@/lib/workspace";
+import { loadDealSummaries } from "@/deals/query";
 import { MAX_REPORT_MAILBOX_WINDOW } from "@/mailboxes/volume";
 import { buildFunnel, formatPercent } from "@/reports/metrics";
 import { loadReportData } from "@/reports/data";
@@ -53,7 +54,7 @@ export default async function ReportsPage({
     report,
     { data: mailboxRows },
     { data: healthRows },
-    { data: dealRows },
+    dealRows,
     { data: activityRows },
     contactedResult,
     lifetime,
@@ -77,11 +78,9 @@ export default async function ReportsPage({
       .eq("workspace_id", workspaceId)
       .order("date", { ascending: false })
       .limit(200),
-    supabase
-      .from("deals")
-      .select("id, status, currency, deal_prices(niche, price)")
-      .eq("workspace_id", workspaceId)
-      .limit(5000),
+    // Paged to the 80,000 deal cap: the bare limit this replaces was clipped
+    // to 1,000 rows by PostgREST, so deal values stopped counting there.
+    loadDealSummaries(supabase, workspaceId),
     // The Latest activity feed: the most recent real email traffic. Warmup
     // chatter is excluded so mailbox-to-mailbox noise never drowns the feed.
     // Fetch extra rows and also drop meta.kind = "warmup" in code below:
@@ -110,11 +109,7 @@ export default async function ReportsPage({
   const engagement = report.engagement;
   const volumes = report.volumes;
 
-  const deals = (dealRows ?? []) as unknown as {
-    id: string;
-    status: string;
-    deal_prices: { niche: string; price: number }[];
-  }[];
+  const deals = dealRows;
 
   const activity = ((activityRows ?? []) as unknown as ActivityRow[])
     .filter((row) => row.meta?.kind !== "warmup")
