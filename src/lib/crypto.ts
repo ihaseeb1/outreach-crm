@@ -11,8 +11,7 @@ import { env } from "@/lib/env";
 
 const VERSION = "v1";
 
-function key(): Buffer {
-  const raw = env.encryptionKey();
+function parseKey(raw: string): Buffer {
   const buf = /^[0-9a-fA-F]{64}$/.test(raw)
     ? Buffer.from(raw, "hex")
     : Buffer.from(raw, "base64");
@@ -24,9 +23,22 @@ function key(): Buffer {
   return buf;
 }
 
+function key(): Buffer {
+  return parseKey(env.encryptionKey());
+}
+
 export function encryptSecret(plaintext: string): string {
+  return encryptSecretWithKey(plaintext, key());
+}
+
+export function decryptSecret(payload: string): string {
+  return decryptSecretWithKey(payload, key());
+}
+
+/** Explicit-key variants, for the one-off key rotation in key-rotation.ts. */
+export function encryptSecretWithKey(plaintext: string, keyBuf: Buffer): string {
   const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv("aes-256-gcm", key(), iv);
+  const cipher = crypto.createCipheriv("aes-256-gcm", keyBuf, iv);
   const ciphertext = Buffer.concat([
     cipher.update(plaintext, "utf8"),
     cipher.final(),
@@ -40,7 +52,7 @@ export function encryptSecret(plaintext: string): string {
   ].join(".");
 }
 
-export function decryptSecret(payload: string): string {
+export function decryptSecretWithKey(payload: string, keyBuf: Buffer): string {
   const parts = payload.split(".");
   if (parts.length !== 4 || parts[0] !== VERSION) {
     throw new Error("Malformed encrypted payload.");
@@ -48,7 +60,7 @@ export function decryptSecret(payload: string): string {
   const [, ivB64, tagB64, dataB64] = parts as [string, string, string, string];
   const decipher = crypto.createDecipheriv(
     "aes-256-gcm",
-    key(),
+    keyBuf,
     Buffer.from(ivB64, "base64"),
   );
   decipher.setAuthTag(Buffer.from(tagB64, "base64"));
@@ -56,6 +68,11 @@ export function decryptSecret(payload: string): string {
     decipher.update(Buffer.from(dataB64, "base64")),
     decipher.final(),
   ]).toString("utf8");
+}
+
+/** Parse an APP_ENCRYPTION_KEY-shaped value (64 hex or 44 base64 chars). */
+export function parseEncryptionKey(raw: string): Buffer {
+  return parseKey(raw);
 }
 
 /** Encrypt an arbitrary credential object (SMTP/IMAP settings, OAuth tokens). */
