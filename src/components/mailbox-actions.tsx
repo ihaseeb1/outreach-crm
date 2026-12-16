@@ -33,8 +33,28 @@ export function MailboxActions({
     setMessage(null);
     try {
       const response = await request();
-      const payload = await response.json();
-      if (!response.ok) throw new Error(String(payload.error ?? "Failed."));
+      // Parse defensively: a server function that dies before answering
+      // returns an empty/non-JSON body, and response.json() would surface
+      // only "Unexpected end of JSON input" instead of the real failure.
+      const rawText = await response.text();
+      let payload: Record<string, unknown> = {};
+      try {
+        payload = rawText
+          ? (JSON.parse(rawText) as Record<string, unknown>)
+          : {};
+      } catch {
+        payload = {};
+      }
+      if (!response.ok) {
+        throw new Error(
+          String(
+            payload.error ??
+              `The server did not answer properly (HTTP ${response.status}). ` +
+                "Please retry — if it keeps happening, the CRM's server " +
+                "logs (Netlify → Functions) will name the failure.",
+          ),
+        );
+      }
       const text = onOk(payload);
       if (text) setMessage(text);
       router.refresh();

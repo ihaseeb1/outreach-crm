@@ -24,6 +24,27 @@ const bodySchema = z.object({
  * unsubscribe headers all get exercised).
  */
 export async function POST(request: Request) {
+  try {
+    return await testMailbox(request);
+  } catch (error) {
+    // Same contract as POST /api/mailboxes: a throw here (e.g. decrypting
+    // stored credentials without APP_ENCRYPTION_KEY on this host) must come
+    // back as JSON with the real reason, never an empty 500 the UI reports
+    // as a JSON parse error.
+    console.error("POST /api/mailboxes/test failed:", error);
+    return NextResponse.json(
+      {
+        error:
+          error instanceof Error
+            ? error.message
+            : "Testing the mailbox failed unexpectedly.",
+      },
+      { status: 500 },
+    );
+  }
+}
+
+async function testMailbox(request: Request) {
   const session = await getSession();
   if (!session) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });

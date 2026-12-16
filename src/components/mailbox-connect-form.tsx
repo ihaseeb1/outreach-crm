@@ -54,8 +54,25 @@ export function MailboxConnectForm() {
         }),
       });
 
-      const payload = await response.json();
-      if (!response.ok) throw new Error(payload.error ?? "Could not connect.");
+      // Parse defensively: if the server function dies before answering
+      // (timeout, crash), the body is empty or HTML and response.json()
+      // throws "Unexpected end of JSON input" — a message that tells the
+      // user nothing about what actually failed.
+      const text = await response.text();
+      let payload: { error?: string } = {};
+      try {
+        payload = text ? (JSON.parse(text) as { error?: string }) : {};
+      } catch {
+        payload = {};
+      }
+      if (!response.ok) {
+        throw new Error(
+          payload.error ??
+            `The server did not answer properly (HTTP ${response.status}). ` +
+              "Please retry — if it keeps happening, the CRM's server logs " +
+              "(Netlify → Functions) will name the failure.",
+        );
+      }
 
       setEmail("");
       setPassword("");

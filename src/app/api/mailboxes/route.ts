@@ -47,6 +47,27 @@ const connectSchema = z.object({
  * ones and warmup pairs them up.
  */
 export async function POST(request: Request) {
+  try {
+    return await connectMailbox(request);
+  } catch (error) {
+    // An uncaught throw here (missing APP_ENCRYPTION_KEY, a dead admin
+    // client, …) makes the host return an empty/non-JSON 500, and the UI can
+    // only report "Unexpected end of JSON input". Always answer in JSON so
+    // the real reason reaches the person connecting the mailbox.
+    console.error("POST /api/mailboxes failed:", error);
+    return NextResponse.json(
+      {
+        error:
+          error instanceof Error
+            ? error.message
+            : "Connecting the mailbox failed unexpectedly.",
+      },
+      { status: 500 },
+    );
+  }
+}
+
+async function connectMailbox(request: Request) {
   const session = await getSession();
   if (!session) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
@@ -207,6 +228,23 @@ const patchSchema = z.object({
 });
 
 export async function PATCH(request: Request) {
+  try {
+    return await patchMailbox(request);
+  } catch (error) {
+    console.error("PATCH /api/mailboxes failed:", error);
+    return NextResponse.json(
+      {
+        error:
+          error instanceof Error
+            ? error.message
+            : "Updating the mailbox failed unexpectedly.",
+      },
+      { status: 500 },
+    );
+  }
+}
+
+async function patchMailbox(request: Request) {
   const session = await getSession();
   if (!session) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
@@ -291,6 +329,23 @@ export async function PATCH(request: Request) {
 }
 
 export async function DELETE(request: Request) {
+  try {
+    return await deleteMailbox(request);
+  } catch (error) {
+    console.error("DELETE /api/mailboxes failed:", error);
+    return NextResponse.json(
+      {
+        error:
+          error instanceof Error
+            ? error.message
+            : "Removing the mailbox failed unexpectedly.",
+      },
+      { status: 500 },
+    );
+  }
+}
+
+async function deleteMailbox(request: Request) {
   const session = await getSession();
   if (!session) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });

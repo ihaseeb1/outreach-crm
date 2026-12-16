@@ -78,8 +78,15 @@ export class SmtpProvider implements MailboxProvider {
     return { user, pass };
   }
 
-  private async smtp(): Promise<Transporter> {
-    if (this.transporter) return this.transporter;
+  private async smtp(timeouts?: {
+    connection: number;
+    greeting: number;
+    socket: number;
+  }): Promise<Transporter> {
+    // A caller-supplied budget builds a throwaway transporter: the cached one
+    // carries the engine's patient timeouts, and verify (below) must not
+    // inherit them.
+    if (!timeouts && this.transporter) return this.transporter;
     const { host, port, secure } = this.credentials.smtp;
     const options: SMTPTransport.Options = {
       host,
@@ -88,41 +95,84 @@ export class SmtpProvider implements MailboxProvider {
       auth: await this.smtpAuth(),
       // Unpooled (nodemailer's default): one connection per message keeps sends
       // spaced out, so Gmail never sees a burst down a single connection.
-      connectionTimeout: 20_000,
-      greetingTimeout: 20_000,
-      socketTimeout: 30_000,
+      connectionTimeout: timeouts?.connection ?? 20_000,
+      greetingTimeout: timeouts?.greeting ?? 20_000,
+      socketTimeout: timeouts?.socket ?? 30_000,
     };
-    this.transporter = nodemailer.createTransport(options);
-    return this.transporter;
+    const transporter = nodemailer.createTransport(options);
+    if (!timeouts) this.transporter = transporter;
+    return transporter;
   }
 
   async verify(): Promise<VerifyResult> {
     const result: VerifyResult = { ok: false, smtp: false, imap: false };
 
+    // Verify only ever runs from the dashboard's connect/test routes, which
+    // live in a serverless function with a hard wall-clock budget (Netlify's
+    // free tier kills the function at 10s, cold start included, and returns
+    // an empty body, which the UI then reports as a JSON parse error). The
+    // engine's timeouts — 20s SMTP greeting, 18s IMAP socket, run one after
+    // the other — can outlive that budget on a slow Gmail greeting, so
+    // verify checks both legs in parallel under a short budget, with an
+    // overall deadline that still answers with a named result instead of
+    // dying silently at the platform limit.
+    const budget = { connection: 4_000, greeting: 4_000, socket: 6_000 };
+
+    const throwaway = await this.smtp(budget);
+    const smtpCheck = throwaway.verify();
+
+    // No retry: verify exists to report the real reason a mailbox will not
+    // connect, and a retry would only ever hide the first error behind the
+    // second.
+    const imapCheck = this.withImap(
+      async (client) => {
+        const lock = await client.getMailboxLock("INBOX");
+        lock.release();
+      },
+      { retries: 0, timeouts: budget },
+    );
+
+    const deadline = new Promise<never>((_, reject) => {
+      setTimeout(
+        () =>
+          reject(
+            new Error(
+              "Gmail did not finish answering within 7 seconds. " +
+                "This is usually a slow connection — please retry.",
+            ),
+          ),
+        7_000,
+      );
+    });
+
+    let smtpOutcome: PromiseSettledResult<unknown>;
+    let imapOutcome: PromiseSettledResult<unknown>;
     try {
-      await (await this.smtp()).verify();
-      result.smtp = true;
+      [smtpOutcome, imapOutcome] = await Promise.race([
+        Promise.allSettled([smtpCheck, imapCheck]),
+        deadline,
+      ]);
     } catch (error) {
-      result.error = `SMTP: ${message(error)}`;
+      // The deadline fired: report it as the failure of whichever leg was
+      // still outstanding, SMTP first to match the reporting order below.
+      // The route's provider.close() tears down the abandoned sockets.
+      result.error = `SMTP/IMAP: ${message(error)}`;
       return result;
+    } finally {
+      throwaway.close();
     }
 
-    try {
-      // No retry: verify exists to report the real reason a mailbox will not
-      // connect, and a retry would only ever hide the first error behind the
-      // second.
-      await this.withImap(
-        async (client) => {
-          const lock = await client.getMailboxLock("INBOX");
-          lock.release();
-        },
-        { retries: 0 },
-      );
-      result.imap = true;
-    } catch (error) {
-      result.error = `IMAP: ${message(error)}`;
+    if (smtpOutcome.status === "rejected") {
+      result.error = `SMTP: ${message(smtpOutcome.reason)}`;
       return result;
     }
+    result.smtp = true;
+
+    if (imapOutcome.status === "rejected") {
+      result.error = `IMAP: ${message(imapOutcome.reason)}`;
+      return result;
+    }
+    result.imap = true;
 
     result.ok = true;
     return result;
@@ -151,7 +201,11 @@ export class SmtpProvider implements MailboxProvider {
     };
   }
 
-  private async imapClient(): Promise<ImapFlow> {
+  private async imapClient(timeouts?: {
+    connection: number;
+    greeting: number;
+    socket: number;
+  }): Promise<ImapFlow> {
     const { host, port, secure } = this.credentials.imap;
     return new ImapFlow({
       host,
@@ -170,9 +224,9 @@ export class SmtpProvider implements MailboxProvider {
       // stopwatch always fired first and the only thing anyone ever saw was
       // "Timed out after 25s", with no clue whether it was the connect, the
       // login or the fetch.
-      connectionTimeout: 12_000,
-      greetingTimeout: 12_000,
-      socketTimeout: 18_000,
+      connectionTimeout: timeouts?.connection ?? 12_000,
+      greetingTimeout: timeouts?.greeting ?? 12_000,
+      socketTimeout: timeouts?.socket ?? 18_000,
     });
   }
 
@@ -187,7 +241,10 @@ export class SmtpProvider implements MailboxProvider {
    */
   private async withImap<T>(
     fn: (client: ImapFlow) => Promise<T>,
-    options: { retries?: number } = {},
+    options: {
+      retries?: number;
+      timeouts?: { connection: number; greeting: number; socket: number };
+    } = {},
   ): Promise<T> {
     const retries = options.retries ?? 1;
     let lastError: unknown = new Error("IMAP: no attempt was made.");
@@ -195,7 +252,7 @@ export class SmtpProvider implements MailboxProvider {
     for (let attempt = 0; attempt <= retries; attempt += 1) {
       if (this.closed) throw new Error("The mailbox connection was closed.");
 
-      const client = await this.imapClient();
+      const client = await this.imapClient(options.timeouts);
       this.liveClients.add(client);
       // A dead socket makes close()/logout() emit 'error' asynchronously;
       // without a listener Node treats that emit as an uncaught exception
