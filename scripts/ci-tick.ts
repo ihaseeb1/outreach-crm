@@ -24,7 +24,6 @@
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 
 import { recordWorkerRun } from "../src/lib/heartbeat";
-import { runKeyRotationIfStaged } from "../src/lib/key-rotation";
 import { runCampaignBatch } from "../src/campaigns/run";
 import { syncSuppressedCampaignContacts } from "../src/campaigns/enroll";
 import { runInboundPoll } from "../src/mail/poll";
@@ -96,11 +95,6 @@ async function step<T>(
 }
 
 async function runFastLane(supabase: SupabaseClient): Promise<void> {
-  // One-off key rotation first: if a new APP_ENCRYPTION_KEY is staged, every
-  // mailbox credential is re-encrypted before any job decrypts one, and this
-  // process switches to the new key for the rest of the tick. Dormant (one
-  // select) when nothing is staged. See src/lib/key-rotation.ts.
-  await step(supabase, null, () => runKeyRotationIfStaged(supabase));
   // The live outreach loop. No 60s function budget here, so inbound can cover
   // every mailbox in one pass instead of a few at a time.
   await step(supabase, null, () =>
