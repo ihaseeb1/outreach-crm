@@ -124,8 +124,12 @@ export async function runCampaignBatch(
   // in-memory check the send path uses, so send semantics are unchanged.
   const due: CampaignContact[] = [];
   const mailboxPools = new Map<string, MailboxPool>();
+  // Egress guard (2026-12-16 quota watch): every campaign pool in a
+  // workspace needs the same warmup + sent-today tier rows. Fetch them
+  // once per workspace per tick instead of once per campaign (11x).
+  const tierCache: PoolTierCache = new Map();
   for (const campaign of sendable) {
-    const pool = await loadMailboxes(supabase, campaign);
+    const pool = await loadMailboxes(supabase, campaign, tierCache);
     mailboxPools.set(campaign.id, pool);
     if (pool.mailboxes.length === 0) {
       result.notes.push(`${campaign.name}: no usable mailbox`);
@@ -189,6 +193,7 @@ export async function runCampaignBatch(
             windows.get(campaign.id) ?? resolveWindow(campaign.settings),
             result,
             mailboxPools.get(campaign.id),
+            tierCache,
           )
         : null;
       contexts.set(entry.campaign_id, ctx);
@@ -349,6 +354,7 @@ async function loadCampaignContext(
   window: ResolvedWindow,
   result: CampaignBatchResult,
   preloadedPool?: MailboxPool,
+  tierCache?: PoolTierCache,
 ): Promise<CampaignContext | null> {
   const steps = await loadSteps(supabase, campaign.id);
   if (steps.length === 0) {
@@ -356,7 +362,8 @@ async function loadCampaignContext(
     return null;
   }
 
-  const pool = preloadedPool ?? (await loadMailboxes(supabase, campaign));
+  const pool =
+    preloadedPool ?? (await loadMailboxes(supabase, campaign, tierCache));
   if (pool.mailboxes.length === 0) {
     result.notes.push(`${campaign.name}: no usable mailbox`);
     return null;
@@ -769,9 +776,93 @@ async function loadSteps(
   return (data ?? []) as SequenceStep[];
 }
 
+interface SentTierRow {
+  mailbox_id: string | null;
+  is_warmup: boolean | null;
+  step_number: number | null;
+  kind: string | null;
+}
+
+interface PoolTierData {
+  warmupByMailbox: Map<
+    string,
+    { enabled: boolean; currentDailyVolume: number; targetDailyVolume: number }
+  >;
+  sentByMailbox: Map<string, SentTierRow[]>;
+}
+
+/** Per-tick cache of pool tier data, keyed by workspace. */
+type PoolTierCache = Map<string, PoolTierData>;
+
+/**
+ * Warmup settings + today's sent rows for every active mailbox in a
+ * workspace, fetched once per tick and shared by all campaign pools.
+ * Pools only ever read their own mailboxes' entries, so sharing the
+ * workspace-wide superset changes nothing a pool can observe — it just
+ * stops the same rows crossing the wire once per campaign.
+ */
+async function loadPoolTierData(
+  supabase: SupabaseClient,
+  workspaceId: string,
+  cache: PoolTierCache,
+): Promise<PoolTierData> {
+  const hit = cache.get(workspaceId);
+  if (hit) return hit;
+
+  const { data: idRows } = await supabase
+    .from("mailboxes")
+    .select("id")
+    .eq("workspace_id", workspaceId)
+    .eq("is_active", true);
+  const ids = ((idRows ?? []) as { id: string }[]).map((row) => row.id);
+
+  const warmupByMailbox: PoolTierData["warmupByMailbox"] = new Map();
+  const sentByMailbox: PoolTierData["sentByMailbox"] = new Map();
+  if (ids.length > 0) {
+    const { data: warmupRows } = await supabase
+      .from("warmup_settings")
+      .select("mailbox_id, enabled, current_daily_volume, target_daily_volume")
+      .in("mailbox_id", ids);
+    for (const row of (warmupRows ?? []) as {
+      mailbox_id: string;
+      enabled: boolean;
+      current_daily_volume: number;
+      target_daily_volume: number;
+    }[]) {
+      warmupByMailbox.set(row.mailbox_id, {
+        enabled: row.enabled,
+        currentDailyVolume: row.current_daily_volume,
+        targetDailyVolume: row.target_daily_volume,
+      });
+    }
+
+    // Project only meta.kind instead of shipping every full meta blob
+    // (egress guard 2026-12-16 — same warmup test, ~80% fewer bytes).
+    const { data: sentRows } = await supabase
+      .from("messages")
+      .select("mailbox_id, is_warmup, step_number, kind:meta->>kind")
+      .eq("workspace_id", workspaceId)
+      .eq("direction", "outbound")
+      .eq("status", "sent")
+      .gte("sent_at", startOfWorkspaceDay().toISOString())
+      .in("mailbox_id", ids);
+    for (const row of (sentRows ?? []) as SentTierRow[]) {
+      if (!row.mailbox_id) continue;
+      const list = sentByMailbox.get(row.mailbox_id) ?? [];
+      list.push(row);
+      sentByMailbox.set(row.mailbox_id, list);
+    }
+  }
+
+  const data: PoolTierData = { warmupByMailbox, sentByMailbox };
+  cache.set(workspaceId, data);
+  return data;
+}
+
 async function loadMailboxes(
   supabase: SupabaseClient,
   campaign: Campaign,
+  tierCache: PoolTierCache = new Map(),
 ): Promise<MailboxPool> {
   let query = supabase
     .from("mailboxes")
@@ -792,29 +883,13 @@ async function loadMailboxes(
 
   // Hold real sending to what warmup has actually reached. Rotation already
   // works off daily_limit, so folding the allowance into that field keeps the
-  // capacity and rest rules in one place instead of two.
-  const { data: warmupRows } = await supabase
-    .from("warmup_settings")
-    .select("mailbox_id, enabled, current_daily_volume, target_daily_volume")
-    .in(
-      "mailbox_id",
-      mailboxes.map((mailbox) => mailbox.id),
-    );
-
-  const warmupByMailbox = new Map(
-    ((warmupRows ?? []) as {
-      mailbox_id: string;
-      enabled: boolean;
-      current_daily_volume: number;
-      target_daily_volume: number;
-    }[]).map((row) => [
-      row.mailbox_id,
-      {
-        enabled: row.enabled,
-        currentDailyVolume: row.current_daily_volume,
-        targetDailyVolume: row.target_daily_volume,
-      },
-    ]),
+  // capacity and rest rules in one place instead of two. Warmup settings and
+  // today's sent rows come from the per-tick workspace cache (see
+  // loadPoolTierData) — identical rows, fetched once instead of per campaign.
+  const { warmupByMailbox, sentByMailbox } = await loadPoolTierData(
+    supabase,
+    campaign.workspace_id,
+    tierCache,
   );
 
   // Sends so far today (Pakistan day), per mailbox, split warmup /
@@ -824,40 +899,23 @@ async function loadMailboxes(
   // best-effort follow-up write; the kind is written at insert).
   const tiers = new Map<string, MailboxTierCounts>();
   const warmupSentByMailbox = new Map<string, number>();
-  // Project only meta.kind instead of shipping every full meta blob
-  // (egress guard 2026-12-16 — same warmup test, ~80% fewer bytes).
-  const { data: sentRows } = await supabase
-    .from("messages")
-    .select("mailbox_id, is_warmup, step_number, kind:meta->>kind")
-    .eq("workspace_id", campaign.workspace_id)
-    .eq("direction", "outbound")
-    .eq("status", "sent")
-    .gte("sent_at", startOfWorkspaceDay().toISOString())
-    .in(
-      "mailbox_id",
-      mailboxes.map((mailbox) => mailbox.id),
-    );
-  for (const row of (sentRows ?? []) as {
-    mailbox_id: string | null;
-    is_warmup: boolean | null;
-    step_number: number | null;
-    kind: string | null;
-  }[]) {
-    if (!row.mailbox_id) continue;
-    const isWarmup = row.is_warmup === true || row.kind === "warmup";
-    if (isWarmup) {
-      warmupSentByMailbox.set(
-        row.mailbox_id,
-        (warmupSentByMailbox.get(row.mailbox_id) ?? 0) + 1,
-      );
-      continue;
+  for (const mailbox of mailboxes) {
+    for (const row of sentByMailbox.get(mailbox.id) ?? []) {
+      const isWarmup = row.is_warmup === true || row.kind === "warmup";
+      if (isWarmup) {
+        warmupSentByMailbox.set(
+          mailbox.id,
+          (warmupSentByMailbox.get(mailbox.id) ?? 0) + 1,
+        );
+        continue;
+      }
+      const tier =
+        tiers.get(mailbox.id) ??
+        ({ newSentToday: 0, followupsSentToday: 0, outreachCap: 0 } satisfies MailboxTierCounts);
+      if (row.step_number === 1) tier.newSentToday += 1;
+      else if ((row.step_number ?? 0) >= 2) tier.followupsSentToday += 1;
+      tiers.set(mailbox.id, tier);
     }
-    const tier =
-      tiers.get(row.mailbox_id) ??
-      ({ newSentToday: 0, followupsSentToday: 0, outreachCap: 0 } satisfies MailboxTierCounts);
-    if (row.step_number === 1) tier.newSentToday += 1;
-    else if ((row.step_number ?? 0) >= 2) tier.followupsSentToday += 1;
-    tiers.set(row.mailbox_id, tier);
   }
 
   const today = workspaceDay();
